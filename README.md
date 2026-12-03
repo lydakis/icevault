@@ -85,9 +85,19 @@ cp -R build/IceVault.app /Applications/
 open /Applications/IceVault.app
 ```
 
+## Bucket Setup (do this before the first backup)
+
+1. Create a bucket in your chosen region.
+2. Turn on **Bucket Versioning** (bucket > Properties > Bucket Versioning > Enable).
+   IceVault refuses to back up to a bucket without versioning, because a changed or corrupted file
+   would otherwise overwrite the only backup copy. (You can override this in Settings, but don't.)
+3. Add a lifecycle rule that permanently deletes noncurrent versions after, for example, 180 days,
+   so old versions don't pile up forever. Deep Archive bills each version for at least 180 days anyway.
+
 ## Least-Privilege IAM Policy
 
-Replace `YOUR_BUCKET_NAME` with your bucket. This policy scopes access to one bucket and only upload-related actions.
+Replace `YOUR_BUCKET_NAME` with your bucket. This policy lets IceVault upload, check that uploaded files still
+exist, clean up interrupted uploads and confirm versioning. It cannot delete objects or change bucket settings.
 
 ```json
 {
@@ -97,25 +107,50 @@ Replace `YOUR_BUCKET_NAME` with your bucket. This policy scopes access to one bu
       "Sid": "IceVaultBucketAccess",
       "Effect": "Allow",
       "Action": [
-        "s3:HeadBucket"
+        "s3:ListBucket",
+        "s3:GetBucketLocation",
+        "s3:GetBucketVersioning",
+        "s3:ListBucketMultipartUploads"
       ],
       "Resource": "arn:aws:s3:::YOUR_BUCKET_NAME"
     },
     {
-      "Sid": "IceVaultObjectUploadAccess",
+      "Sid": "IceVaultObjectAccess",
       "Effect": "Allow",
       "Action": [
+        "s3:GetObject",
         "s3:PutObject",
-        "s3:CreateMultipartUpload",
-        "s3:UploadPart",
-        "s3:CompleteMultipartUpload",
-        "s3:AbortMultipartUpload"
+        "s3:AbortMultipartUpload",
+        "s3:ListMultipartUploadParts"
       ],
       "Resource": "arn:aws:s3:::YOUR_BUCKET_NAME/*"
+    },
+    {
+      "Sid": "DenyObjectCreationIfNotDeepArchive",
+      "Effect": "Deny",
+      "Action": "s3:PutObject",
+      "Resource": "arn:aws:s3:::YOUR_BUCKET_NAME/*",
+      "Condition": {
+        "Bool": { "s3:ObjectCreationOperation": "true" },
+        "StringNotEquals": { "s3:x-amz-storage-class": "DEEP_ARCHIVE" }
+      }
     }
   ]
 }
 ```
+
+Notes:
+
+- `HeadBucket` and `HeadObject` are authorized by `s3:ListBucket` and `s3:GetObject`. Without them,
+  "Test Connection" fails and IceVault can't confirm that backed-up files still exist.
+- Multipart uploads (`CreateMultipartUpload`, `UploadPart`, `CompleteMultipartUpload`) are covered by `s3:PutObject`.
+- `s3:GetObject` does not let this key read archived file contents: Deep Archive objects must be restored first,
+  which needs `s3:RestoreObject`. Keep restore permissions on a separate admin login (see [docs/RESTORE.md](docs/RESTORE.md)).
+
+## Restoring Files
+
+See [docs/RESTORE.md](docs/RESTORE.md). Deep Archive restores take 12 to 48 hours, so IceVault is best used as an
+offsite copy next to a local backup such as Time Machine. Do a test restore after your first backup.
 
 ## AWS Credentials Setup
 
@@ -190,6 +225,14 @@ Supported intervals:
 - Custom (every N hours)
 
 Configure this in the Settings UI under **Scheduling**.
+
+Scheduled runs need **Full Disk Access** to read protected folders such as Documents, Desktop and Photos
+(System Settings > Privacy & Security > Full Disk Access > add IceVault). Folders IceVault can't read are listed
+as warnings in History rather than skipped silently, and a run that can't read the source folder at all fails.
+
+If a scheduled backup fails or finishes with warnings, IceVault posts a notification. The menu bar app also
+warns, at most once a day, when the last successful backup is more than two schedule intervals old (at least
+48 hours). The scheduled run's log is at `~/Library/Logs/IceVault.launchagent.log`.
 
 ## Releases + Homebrew
 

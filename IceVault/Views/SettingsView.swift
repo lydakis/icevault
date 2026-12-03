@@ -122,6 +122,13 @@ struct SettingsView: View {
                         }
                     }
                     .pickerStyle(.menu)
+
+                    Toggle("Allow buckets without versioning (not recommended)", isOn: $draft.allowUnversionedBucket)
+                    Text(draft.allowUnversionedBucket
+                        ? "Backups will run even if the bucket keeps no old versions. A changed or corrupted file then overwrites its only backup copy."
+                        : "Backups stop if bucket versioning is off, so a changed or corrupted file can't overwrite its only backup copy.")
+                        .font(.caption)
+                        .foregroundStyle(draft.allowUnversionedBucket ? .orange : .secondary)
                 }
 
                 settingsCard(title: "Source & Filters", systemImage: "folder.badge.gearshape") {
@@ -145,6 +152,19 @@ struct SettingsView: View {
                         : "Hidden dotfiles are ignored by default to avoid backing up local app metadata.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+
+                    HStack(alignment: .top, spacing: 10) {
+                        Text("Scheduled backups can only read Documents, Desktop, Photos and other protected folders if IceVault has Full Disk Access.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        Spacer()
+
+                        Button("Open Full Disk Access…") {
+                            openFullDiskAccessSettings()
+                        }
+                    }
                 }
 
                 settingsCard(title: "Transfer Performance", systemImage: "speedometer") {
@@ -355,6 +375,13 @@ struct SettingsView: View {
             .padding(.vertical, 5)
             .foregroundStyle(color)
             .background(color.opacity(0.12), in: Capsule())
+    }
+
+    private func openFullDiskAccessSettings() {
+        guard let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") else {
+            return
+        }
+        NSWorkspace.shared.open(url)
     }
 
     private var regionOptions: [String] {

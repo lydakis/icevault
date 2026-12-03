@@ -13,6 +13,15 @@ final class MockBackupEngineS3Client: GlacierS3Client {
     var headObjectErrorsByKey: [String: Error] = [:]
     var defaultHeadObjectOutput = HeadObjectOutput()
     var defaultHeadObjectError: Error?
+    var bucketVersioningStatus: S3ClientTypes.BucketVersioningStatus? = .enabled
+    var bucketVersioningError: Error?
+
+    func getBucketVersioning(input: GetBucketVersioningInput) async throws -> GetBucketVersioningOutput {
+        if let bucketVersioningError {
+            throw bucketVersioningError
+        }
+        return GetBucketVersioningOutput(status: bucketVersioningStatus)
+    }
 
     func createMultipartUpload(input: CreateMultipartUploadInput) async throws -> CreateMultipartUploadOutput {
         CreateMultipartUploadOutput(uploadId: "upload-id")

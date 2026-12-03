@@ -108,6 +108,7 @@ struct MenuBarView: View {
         .frame(width: 340)
         .onAppear {
             appState.refreshSSOSessionStatus()
+            appState.reloadHistoryFromStorage()
         }
         .alert(
             "Authentication Required",
@@ -222,6 +223,21 @@ struct MenuBarView: View {
                 Label(latestDeferredUploadStatusText, systemImage: "exclamationmark.triangle.fill")
                     .font(.caption)
                     .foregroundStyle(.orange)
+            }
+
+            if let backupOverdueMessage = appState.backupOverdueMessage() {
+                Label(backupOverdueMessage, systemImage: "clock.badge.exclamationmark")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.red)
+            }
+
+            if let latestWarnings = appState.history.first?.warnings, !latestWarnings.isEmpty {
+                ForEach(latestWarnings, id: \.self) { warning in
+                    Label(warning, systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
         }
     }

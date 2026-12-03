@@ -248,7 +248,7 @@ below are two versions:
     {
       "Sid": "AllowListBucket",
       "Effect": "Allow",
-      "Action": ["s3:ListBucket"],
+      "Action": ["s3:ListBucket", "s3:GetBucketVersioning"],
       "Resource": "arn:aws:s3:::YOUR_BUCKET"
     },
     {
@@ -290,6 +290,7 @@ why the deny works:
       "Action": [
         "s3:ListBucket",
         "s3:GetBucketLocation",
+        "s3:GetBucketVersioning",
         "s3:ListBucketMultipartUploads"
       ],
       "Resource": "arn:aws:s3:::YOUR_BUCKET"

@@ -117,12 +117,26 @@ protocol GlacierS3Client {
     func putObject(input: PutObjectInput) async throws -> PutObjectOutput
     func headObject(input: HeadObjectInput) async throws -> HeadObjectOutput
     func headBucket(input: HeadBucketInput) async throws -> HeadBucketOutput
+    func getBucketVersioning(input: GetBucketVersioningInput) async throws -> GetBucketVersioningOutput
 }
 
 extension GlacierS3Client {
     func headObject(input: HeadObjectInput) async throws -> HeadObjectOutput {
         HeadObjectOutput()
     }
+
+    /// Test doubles default to a versioned bucket; `S3Client` provides the real implementation.
+    func getBucketVersioning(input: GetBucketVersioningInput) async throws -> GetBucketVersioningOutput {
+        GetBucketVersioningOutput(status: .enabled)
+    }
+}
+
+/// Whether S3 keeps old copies of objects when they are overwritten.
+enum BucketVersioningState: Equatable, Sendable {
+    case enabled
+    case suspended
+    /// Versioning has never been turned on for this bucket.
+    case disabled
 }
 
 extension S3Client: GlacierS3Client {}
@@ -520,6 +534,28 @@ final class GlacierClient: @unchecked Sendable {
             try await s3Client.headBucket(
                 input: HeadBucketInput(bucket: trimmedBucket)
             )
+        }
+    }
+
+    func bucketVersioningState(bucket: String) async throws -> BucketVersioningState {
+        let trimmedBucket = bucket.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedBucket.isEmpty else {
+            throw GlacierClientError.invalidBucket
+        }
+
+        let output = try await performS3Operation("getBucketVersioning") {
+            try await s3Client.getBucketVersioning(
+                input: GetBucketVersioningInput(bucket: trimmedBucket)
+            )
+        }
+
+        switch output.status {
+        case .some(.enabled):
+            return .enabled
+        case .some(.suspended):
+            return .suspended
+        default:
+            return .disabled
         }
     }
 

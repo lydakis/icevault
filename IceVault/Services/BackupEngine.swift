@@ -7,6 +7,8 @@ enum BackupEngineError: LocalizedError {
     case databaseUnavailable(String)
     case missingFileRecordID(String)
     case uploadsDeferred(pendingCount: Int, firstErrorDescription: String?)
+    case sourceUnreadable(path: String, reason: String)
+    case bucketVersioningNotEnabled(bucket: String, state: BucketVersioningState)
 
     var errorDescription: String? {
         switch self {
@@ -22,6 +24,11 @@ enum BackupEngineError: LocalizedError {
                 return "Backup finished scanning, but \(normalizedPendingCount) file(s) remain pending after upload failures."
             }
             return "Backup finished scanning, but \(normalizedPendingCount) file(s) remain pending after upload failures. First error: \(firstErrorDescription)"
+        case .sourceUnreadable(let path, let reason):
+            return "IceVault can't read the source folder \(path) (\(reason)). Give IceVault Full Disk Access in System Settings > Privacy & Security, then run the backup again."
+        case .bucketVersioningNotEnabled(let bucket, let state):
+            let stateDescription = state == .suspended ? "suspended" : "not enabled"
+            return "Versioning is \(stateDescription) on bucket \(bucket), so a changed or corrupted file would overwrite the only backup copy. Turn on versioning in the S3 console (bucket > Properties > Bucket Versioning), or allow unversioned buckets in IceVault Settings."
         }
     }
 }
@@ -491,6 +498,11 @@ final class BackupEngine: @unchecked Sendable {
                 database
             )
             await glacierClient.abortStaleMultipartUploads(olderThan: Self.staleMultipartUploadThreshold)
+            let versioningWarning = try await checkBucketVersioning(
+                bucket: bucket,
+                settings: settings,
+                glacierClient: glacierClient
+            )
 
             await MainActor.run {
                 job.status = .scanning
@@ -506,6 +518,10 @@ final class BackupEngine: @unchecked Sendable {
                 job.uploadBytesPerSecond = 0
                 job.isScanInProgress = true
                 job.resetDeferredUploadTelemetry()
+                job.warnings = []
+                if let versioningWarning {
+                    job.addWarning(versioningWarning)
+                }
             }
 
             try Task.checkCancellation()
@@ -543,6 +559,8 @@ final class BackupEngine: @unchecked Sendable {
             )
             let uploadLoopFailureSignal = UploadLoopFailureSignal()
             let deferredUploadFailureTracker = DeferredUploadFailureTracker()
+            let scanIssues = ScanIssueCollector()
+            let remoteAuditTracker = RemoteAuditTracker()
 
             let uploadLoopTask = Task {
                 do {
@@ -578,7 +596,8 @@ final class BackupEngine: @unchecked Sendable {
 
                         try await scanner.scanMetadata(
                             sourceRoot: sourceRoot,
-                            includeHiddenFiles: settings.includeHiddenFiles
+                            includeHiddenFiles: settings.includeHiddenFiles,
+                            issues: scanIssues
                         ) { record in
                             try Task.checkCancellation()
                             try uploadLoopFailureSignal.throwIfFailed()
@@ -622,6 +641,17 @@ final class BackupEngine: @unchecked Sendable {
                         try Task.checkCancellation()
                         try uploadLoopFailureSignal.throwIfFailed()
 
+                        // An unreadable source folder looks like an empty one. Stop before finishScan,
+                        // which would otherwise forget every file in the inventory.
+                        if let rootUnreadableReason = scanIssues.rootUnreadable {
+                            throw BackupEngineError.sourceUnreadable(path: sourceRoot, reason: rootUnreadableReason)
+                        }
+                        if let scanIssueSummary = scanIssues.summary() {
+                            await MainActor.run {
+                                job.addWarning(scanIssueSummary)
+                            }
+                        }
+
                         if !scannedBatch.isEmpty {
                             let pendingPlans = try makePendingPlansForScannedBatch(
                                 scannedBatch,
@@ -646,6 +676,7 @@ final class BackupEngine: @unchecked Sendable {
                             uploadedBefore: remoteAuditUploadedBefore,
                             database: database,
                             glacierClient: glacierClient,
+                            auditTracker: remoteAuditTracker,
                             onPendingPlansBatch: { pendingPlans in
                                 try await self.enqueuePendingPlans(
                                     pendingPlans,
@@ -655,6 +686,11 @@ final class BackupEngine: @unchecked Sendable {
                                 )
                             }
                         )
+                        if let auditWarning = await remoteAuditTracker.warning() {
+                            await MainActor.run {
+                                job.addWarning(auditWarning)
+                            }
+                        }
                         try Task.checkCancellation()
                         try uploadLoopFailureSignal.throwIfFailed()
                         pendingPlanChannel.continuation.finish()
@@ -1265,6 +1301,7 @@ final class BackupEngine: @unchecked Sendable {
         uploadedBefore: Date,
         database: DatabaseService,
         glacierClient: GlacierClient,
+        auditTracker: RemoteAuditTracker? = nil,
         onPendingPlansBatch: (([PendingUploadPlan]) async throws -> Void)? = nil
     ) async throws {
         var lastRelativePath: String?
@@ -1321,8 +1358,12 @@ final class BackupEngine: @unchecked Sendable {
                 },
                 onSuccess: { outcome in
                     switch outcome.result {
-                    case .valid, .inaccessible:
+                    case .valid:
                         break
+                    case .inaccessible:
+                        // Usually the IAM policy lacks s3:GetObject or s3:ListBucket, so the
+                        // check can't tell whether the backup copy still exists. Report it.
+                        await auditTracker?.recordInaccessible()
                     case .missing, .mismatch:
                         try database.markPending(id: outcome.recordID)
                         if let pendingPlan = auditTargetsByRecordID[outcome.recordID] {
@@ -1531,6 +1572,50 @@ final class BackupEngine: @unchecked Sendable {
         if nextFilesTotal > 0 || snapshot.filesUploaded > 0 {
             job.status = .uploading
         }
+    }
+
+    /// Counts remote checks that S3 refused, so a misconfigured IAM policy shows up as a warning.
+    actor RemoteAuditTracker {
+        private(set) var inaccessibleCount = 0
+
+        func recordInaccessible() {
+            inaccessibleCount += 1
+        }
+
+        func warning() -> String? {
+            guard inaccessibleCount > 0 else {
+                return nil
+            }
+            return "S3 refused to confirm \(inaccessibleCount.formatted(.number.grouping(.automatic))) backed-up file(s) still exist. Check that the IAM policy allows s3:GetObject and s3:ListBucket (see the README)."
+        }
+    }
+
+    /// Fails the backup when the bucket keeps no old versions, unless the user opted out.
+    /// Returns a warning when versioning could not be checked or was allowed to be off.
+    private func checkBucketVersioning(
+        bucket: String,
+        settings: AppState.Settings,
+        glacierClient: GlacierClient
+    ) async throws -> String? {
+        let state: BucketVersioningState
+        do {
+            state = try await glacierClient.bucketVersioningState(bucket: bucket)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            if Self.isLikelyAuthenticationFailure(error) {
+                throw error
+            }
+            return "Couldn't check whether versioning is on for bucket \(bucket) (\(error.localizedDescription)). Add s3:GetBucketVersioning to the IAM policy."
+        }
+
+        guard state != .enabled else {
+            return nil
+        }
+        if settings.allowUnversionedBucket {
+            return "Versioning is off for bucket \(bucket): changed files overwrite their only backup copy."
+        }
+        throw BackupEngineError.bucketVersioningNotEnabled(bucket: bucket, state: state)
     }
 
     private func validate(settings: AppState.Settings, sourceRoot: String, bucket: String) throws {
