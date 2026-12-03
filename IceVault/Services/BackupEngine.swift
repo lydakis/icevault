@@ -48,6 +48,9 @@ final class BackupEngine: @unchecked Sendable {
     ) throws -> GlacierClient
 
     private static let staleMultipartUploadThreshold: TimeInterval = 24 * 60 * 60
+
+    /// Test hook: runs once every upload has been handed to the upload loop (scan and audit done).
+    var afterAllUploadsScheduled: (@Sendable () async -> Void)?
     private static let remoteValidationConcurrency = 4
     private static let scanSyncBatchSize = 128
     private static let discoveryProgressUpdateBatchSize = 128
@@ -707,6 +710,7 @@ final class BackupEngine: @unchecked Sendable {
                         try Task.checkCancellation()
                         try uploadLoopFailureSignal.throwIfFailed()
                         pendingPlanChannel.continuation.finish()
+                        await afterAllUploadsScheduled?()
                         try await uploadLoopTask.value
                         if let deferredSummary = await deferredUploadFailureTracker.summary() {
                             let pendingCount = try database.pendingFileCount(for: sourceRoot)
