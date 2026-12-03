@@ -30,6 +30,8 @@ final class AppState: ObservableObject {
         static let defaultManualMaxBufferedPendingPlans = 1024
         static let minimumBufferedPendingPlans = 128
         static let maximumBufferedPendingPlans = 32_768
+        /// Folders that churn constantly and can be rebuilt, so backing them up only adds cost.
+        static let defaultExcludePatterns = ["node_modules", "Library/Caches"]
 
         enum AuthenticationMethod: String, Codable, CaseIterable, Identifiable {
             case staticKeys
@@ -88,6 +90,8 @@ final class AppState: ObservableObject {
         /// When false (the default), backups refuse to run against a bucket without versioning, because a
         /// changed or corrupted local file would otherwise overwrite the only copy in S3.
         var allowUnversionedBucket: Bool = false
+        /// See `ExclusionMatcher` for the pattern rules.
+        var excludePatterns: [String] = Settings.defaultExcludePatterns
 
         enum CodingKeys: String, CodingKey {
             case awsRegion
@@ -103,6 +107,7 @@ final class AppState: ObservableObject {
             case maxConcurrentMultipartPartUploads
             case maxBufferedPendingPlans
             case allowUnversionedBucket
+            case excludePatterns
         }
 
         init(
@@ -121,7 +126,8 @@ final class AppState: ObservableObject {
             maxConcurrentFileUploads: Int = Settings.defaultMaxConcurrentFileUploads,
             maxConcurrentMultipartPartUploads: Int = Settings.defaultMaxConcurrentMultipartPartUploads,
             maxBufferedPendingPlans: Int? = Settings.defaultMaxBufferedPendingPlans,
-            allowUnversionedBucket: Bool = false
+            allowUnversionedBucket: Bool = false,
+            excludePatterns: [String] = Settings.defaultExcludePatterns
         ) {
             self.awsAccessKey = awsAccessKey
             self.awsSecretKey = awsSecretKey
@@ -139,6 +145,7 @@ final class AppState: ObservableObject {
             self.maxConcurrentMultipartPartUploads = Self.clampMultipartPartConcurrency(maxConcurrentMultipartPartUploads)
             self.maxBufferedPendingPlans = Self.clampBufferedPendingPlans(maxBufferedPendingPlans)
             self.allowUnversionedBucket = allowUnversionedBucket
+            self.excludePatterns = excludePatterns
         }
 
         init(from decoder: Decoder) throws {
@@ -166,6 +173,8 @@ final class AppState: ObservableObject {
                 try container.decodeIfPresent(Int.self, forKey: .maxBufferedPendingPlans)
             )
             allowUnversionedBucket = try container.decodeIfPresent(Bool.self, forKey: .allowUnversionedBucket) ?? false
+            excludePatterns = try container.decodeIfPresent([String].self, forKey: .excludePatterns)
+                ?? Self.defaultExcludePatterns
         }
 
         func encode(to encoder: Encoder) throws {
@@ -183,6 +192,7 @@ final class AppState: ObservableObject {
             try container.encode(maxConcurrentMultipartPartUploads, forKey: .maxConcurrentMultipartPartUploads)
             try container.encodeIfPresent(maxBufferedPendingPlans, forKey: .maxBufferedPendingPlans)
             try container.encode(allowUnversionedBucket, forKey: .allowUnversionedBucket)
+            try container.encode(excludePatterns, forKey: .excludePatterns)
         }
 
         static func clampFileUploadConcurrency(_ value: Int) -> Int {
@@ -563,6 +573,7 @@ final class AppState: ObservableObject {
         sanitized.maxConcurrentFileUploads = Settings.clampFileUploadConcurrency(sanitized.maxConcurrentFileUploads)
         sanitized.maxConcurrentMultipartPartUploads = Settings.clampMultipartPartConcurrency(sanitized.maxConcurrentMultipartPartUploads)
         sanitized.maxBufferedPendingPlans = Settings.clampBufferedPendingPlans(sanitized.maxBufferedPendingPlans)
+        sanitized.excludePatterns = ExclusionMatcher(patterns: sanitized.excludePatterns).patterns
         settings = sanitized
         configureSSOTokenMonitor()
         refreshCredentialState()

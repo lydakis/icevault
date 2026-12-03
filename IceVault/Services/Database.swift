@@ -8,6 +8,7 @@ final class DatabaseService: @unchecked Sendable {
     private static let metadataTimestampTolerance: TimeInterval = 0.001
 
     private let dbQueue: DatabaseQueue
+    let databaseURL: URL
 
     init(databaseURL: URL? = nil) throws {
         let resolvedDatabaseURL: URL
@@ -22,6 +23,7 @@ final class DatabaseService: @unchecked Sendable {
             withIntermediateDirectories: true
         )
 
+        self.databaseURL = resolvedDatabaseURL
         dbQueue = try DatabaseQueue(path: resolvedDatabaseURL.path)
         try Self.makeMigrator().migrate(dbQueue)
     }
@@ -243,7 +245,8 @@ final class DatabaseService: @unchecked Sendable {
         for sourceRoot: String,
         afterRelativePath: String?,
         limit: Int,
-        uploadedBefore: Date? = nil
+        uploadedBefore: Date? = nil,
+        notVerifiedSince: Date? = nil
     ) throws -> [FileRecord] {
         try dbQueue.read { db in
             var request = FileRecord
@@ -258,6 +261,12 @@ final class DatabaseService: @unchecked Sendable {
 
             if let uploadedBefore {
                 request = request.filter(FileRecord.Columns.uploadedAt <= uploadedBefore)
+            }
+
+            if let notVerifiedSince {
+                request = request.filter(
+                    FileRecord.Columns.remoteVerifiedAt == nil || FileRecord.Columns.remoteVerifiedAt < notVerifiedSince
+                )
             }
 
             return try request.fetchAll(db)
@@ -340,6 +349,7 @@ final class DatabaseService: @unchecked Sendable {
                             existing.sha256 = ""
                             existing.glacierKey = ""
                             existing.uploadedAt = nil
+                            existing.remoteVerifiedAt = nil
                             existing.storageClass = FileRecord.deepArchiveStorageClass
                             try existing.update(db)
                             pendingRecords.append(existing)
@@ -359,6 +369,7 @@ final class DatabaseService: @unchecked Sendable {
                             existing.sha256 = normalizedScanned.sha256
                             existing.glacierKey = ""
                             existing.uploadedAt = nil
+                            existing.remoteVerifiedAt = nil
                             existing.storageClass = FileRecord.deepArchiveStorageClass
                             try existing.update(db)
                             pendingRecords.append(existing)
@@ -418,10 +429,26 @@ final class DatabaseService: @unchecked Sendable {
                 try db.execute(
                     sql: """
                     UPDATE \(FileRecord.databaseTableName)
-                    SET uploadedAt = ?, glacierKey = ?, storageClass = ?
+                    SET uploadedAt = ?, glacierKey = ?, storageClass = ?, remoteVerifiedAt = NULL
                     WHERE id = ?
                     """,
                     arguments: [uploadedAt, record.glacierKey, FileRecord.deepArchiveStorageClass, record.id]
+                )
+            }
+        }
+    }
+
+    /// Records that the remote audit confirmed these objects, so they aren't checked again for a while.
+    func markRemoteVerified(ids: [Int64], at date: Date = Date()) throws {
+        guard !ids.isEmpty else {
+            return
+        }
+
+        try dbQueue.write { db in
+            for id in ids {
+                try db.execute(
+                    sql: "UPDATE \(FileRecord.databaseTableName) SET remoteVerifiedAt = ? WHERE id = ?",
+                    arguments: [date, id]
                 )
             }
         }
@@ -432,7 +459,7 @@ final class DatabaseService: @unchecked Sendable {
             try db.execute(
                 sql: """
                 UPDATE \(FileRecord.databaseTableName)
-                SET uploadedAt = NULL, storageClass = ?
+                SET uploadedAt = NULL, storageClass = ?, remoteVerifiedAt = NULL
                 WHERE id = ?
                 """,
                 arguments: [FileRecord.deepArchiveStorageClass, id]
@@ -564,6 +591,12 @@ final class DatabaseService: @unchecked Sendable {
                 on: FileRecord.databaseTableName,
                 columns: ["sourcePath", "scanToken", "uploadedAt"]
             )
+        }
+
+        migrator.registerMigration("addFileRecordRemoteVerifiedAt") { db in
+            try db.alter(table: FileRecord.databaseTableName) { table in
+                table.add(column: "remoteVerifiedAt", .datetime)
+            }
         }
 
         return migrator

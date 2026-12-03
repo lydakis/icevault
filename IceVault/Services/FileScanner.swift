@@ -73,6 +73,43 @@ final class ScanIssueCollector: @unchecked Sendable {
     }
 }
 
+/// User-configured exclude patterns, matched against paths relative to the source folder.
+/// A pattern without a slash (`node_modules`, `*.tmp`) matches a file or folder name at any depth.
+/// A pattern with a slash (`Library/Caches`) matches a path from the source folder down.
+struct ExclusionMatcher: Equatable, Sendable {
+    let patterns: [String]
+
+    init(patterns: [String]) {
+        self.patterns = patterns
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .map { $0.hasPrefix("/") ? String($0.dropFirst()) : $0 }
+            .map { $0.hasSuffix("/") ? String($0.dropLast()) : $0 }
+            .filter { !$0.isEmpty }
+    }
+
+    var isEmpty: Bool {
+        patterns.isEmpty
+    }
+
+    /// `relativePath` is the entry's path below the source folder, e.g. `Projects/app/node_modules`.
+    func excludes(relativePath: String) -> Bool {
+        guard !patterns.isEmpty, !relativePath.isEmpty else {
+            return false
+        }
+        let name = (relativePath as NSString).lastPathComponent
+        for pattern in patterns {
+            if pattern.contains("/") {
+                if fnmatch(pattern, relativePath, FNM_PATHNAME) == 0 {
+                    return true
+                }
+            } else if fnmatch(pattern, name, 0) == 0 {
+                return true
+            }
+        }
+        return false
+    }
+}
+
 class FileScanner: @unchecked Sendable {
     struct InventoryStats: Equatable, Sendable {
         let fileCount: Int
@@ -187,6 +224,7 @@ class FileScanner: @unchecked Sendable {
     func scanMetadata(
         sourceRoot: String,
         includeHiddenFiles: Bool,
+        exclusions: ExclusionMatcher? = nil,
         issues: ScanIssueCollector? = nil,
         onRecord: @escaping (FileRecord) async throws -> Void
     ) async throws {
@@ -198,6 +236,7 @@ class FileScanner: @unchecked Sendable {
             sourceRoot: sourceRoot,
             keys: Self.resourceKeys,
             includeHiddenFiles: includeHiddenFiles,
+            exclusions: exclusions,
             issues: issues,
             onRecord: onRecord
         )
@@ -221,13 +260,16 @@ class FileScanner: @unchecked Sendable {
     func inventoryStats(
         sourceRoot: String,
         includeHiddenFiles: Bool,
+        exclusions: ExclusionMatcher? = nil,
         abortCheck: (() throws -> Void)? = nil
     ) throws -> InventoryStats {
         let rootURL = URL(fileURLWithPath: sourceRoot, isDirectory: true).standardizedFileURL
         return try inventoryStats(
             at: rootURL,
+            rootURL: rootURL,
             keys: Self.resourceKeys,
             includeHiddenFiles: includeHiddenFiles,
+            exclusions: exclusions,
             abortCheck: abortCheck
         )
     }
@@ -246,8 +288,10 @@ class FileScanner: @unchecked Sendable {
 
     private func inventoryStats(
         at directoryURL: URL,
+        rootURL: URL,
         keys: Set<URLResourceKey>,
         includeHiddenFiles: Bool,
+        exclusions: ExclusionMatcher?,
         abortCheck: (() throws -> Void)?
     ) throws -> InventoryStats {
         try abortCheck?()
@@ -272,6 +316,9 @@ class FileScanner: @unchecked Sendable {
             if shouldSkip(fileURL: entryURL, includeHiddenFiles: includeHiddenFiles) {
                 continue
             }
+            if let exclusions, exclusions.excludes(relativePath: relativePath(of: entryURL, from: rootURL)) {
+                continue
+            }
 
             let values: URLResourceValues
             do {
@@ -286,8 +333,10 @@ class FileScanner: @unchecked Sendable {
                 }
                 let nestedStats = try inventoryStats(
                     at: entryURL,
+                    rootURL: rootURL,
                     keys: keys,
                     includeHiddenFiles: includeHiddenFiles,
+                    exclusions: exclusions,
                     abortCheck: abortCheck
                 )
                 stats = stats.adding(nestedStats)
@@ -393,6 +442,7 @@ class FileScanner: @unchecked Sendable {
         sourceRoot: String,
         keys: Set<URLResourceKey>,
         includeHiddenFiles: Bool,
+        exclusions: ExclusionMatcher?,
         issues: ScanIssueCollector?,
         onRecord: @escaping (FileRecord) async throws -> Void
     ) async throws {
@@ -423,6 +473,9 @@ class FileScanner: @unchecked Sendable {
             if shouldSkip(fileURL: entryURL, includeHiddenFiles: includeHiddenFiles) {
                 continue
             }
+            if let exclusions, exclusions.excludes(relativePath: relativePath(of: entryURL, from: rootURL)) {
+                continue
+            }
 
             let values: URLResourceValues
             do {
@@ -442,6 +495,7 @@ class FileScanner: @unchecked Sendable {
                     sourceRoot: sourceRoot,
                     keys: keys,
                     includeHiddenFiles: includeHiddenFiles,
+                    exclusions: exclusions,
                     issues: issues,
                     onRecord: onRecord
                 )

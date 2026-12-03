@@ -1,4 +1,5 @@
 import AWSS3
+import CryptoKit
 import Foundation
 import XCTest
 @testable import IceVault
@@ -233,6 +234,140 @@ final class DailyReliabilityTests: XCTestCase {
             XCTAssertEqual(secondJob.status, .completed)
             XCTAssertTrue(secondJob.warnings.contains { $0.contains("S3 refused to confirm 1") })
         }
+    }
+
+    // MARK: - Run lock
+
+    func testRunIsRejectedWhileAnotherBackupHoldsTheLock() async throws {
+        let fixture = try await makeFixture(files: ["file.txt": "data"])
+        defer { fixture.cleanUp() }
+        let job = fixture.job
+
+        let heldLock = try XCTUnwrap(
+            try BackupRunLock.acquire(at: BackupEngine.runLockURL(for: fixture.database))
+        )
+
+        do {
+            try await fixture.engine.run(job: job, settings: fixture.settings)
+            XCTFail("Expected the second backup to be rejected")
+        } catch BackupEngineError.anotherBackupRunning {
+            // expected
+        }
+        XCTAssertEqual(fixture.s3.putObjectInputs.count, 0)
+
+        heldLock.release()
+        let secondJob = await MainActor.run { [sourcePath = fixture.sourceRoot.path] in
+            BackupJob(sourceRoot: sourcePath, bucket: "bucket")
+        }
+        try await fixture.engine.run(job: secondJob, settings: fixture.settings)
+        XCTAssertEqual(fixture.s3.putObjectInputs.count, 1)
+
+        // The lock is released when a run finishes, so a later run can take it.
+        let relock = try BackupRunLock.acquire(at: BackupEngine.runLockURL(for: fixture.database))
+        XCTAssertNotNil(relock)
+        relock?.release()
+    }
+
+    // MARK: - Remote audit interval
+
+    func testRemoteAuditSkipsFilesVerifiedWithinInterval() async throws {
+        let fixture = try await makeFixture(files: ["file.txt": "data"])
+        defer { fixture.cleanUp() }
+        let job = fixture.job
+
+        try await fixture.engine.run(job: job, settings: fixture.settings)
+        XCTAssertEqual(fixture.s3.putObjectInputs.count, 1)
+
+        let payload = Data("data".utf8)
+        let hash = SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined()
+        fixture.s3.headObjectOutputsByKey["file.txt"] = HeadObjectOutput(
+            contentLength: payload.count,
+            metadata: [GlacierClient.sha256MetadataKey: hash],
+            storageClass: .deepArchive
+        )
+
+        // Second run audits the file once and records the verification.
+        let headCountBefore = fixture.s3.headObjectInputs.count
+        try await runAgain(fixture)
+        XCTAssertEqual(fixture.s3.headObjectInputs.count, headCountBefore + 1)
+        XCTAssertNotNil(try fixture.database.allFiles().first?.remoteVerifiedAt)
+
+        // Third run, the same day, doesn't check it again.
+        try await runAgain(fixture)
+        XCTAssertEqual(fixture.s3.headObjectInputs.count, headCountBefore + 1)
+        XCTAssertEqual(fixture.s3.putObjectInputs.count, 1)
+
+        // Once the interval has passed, it is checked again.
+        var record = try XCTUnwrap(fixture.database.allFiles().first)
+        record.remoteVerifiedAt = Date().addingTimeInterval(-BackupEngine.remoteAuditInterval - 60)
+        try fixture.database.updateFile(record)
+        try await runAgain(fixture)
+        XCTAssertEqual(fixture.s3.headObjectInputs.count, headCountBefore + 2)
+    }
+
+    private func runAgain(_ fixture: Fixture) async throws {
+        let job = await MainActor.run { [sourcePath = fixture.sourceRoot.path] in
+            BackupJob(sourceRoot: sourcePath, bucket: "bucket")
+        }
+        try await fixture.engine.run(job: job, settings: fixture.settings)
+        await MainActor.run {
+            XCTAssertEqual(job.status, .completed)
+        }
+    }
+
+    // MARK: - Exclusions
+
+    func testExclusionMatcherNamesAndPaths() {
+        let matcher = ExclusionMatcher(patterns: ["node_modules", "*.tmp", "/Library/Caches/", "  ", "Projects/*/build"])
+
+        XCTAssertEqual(matcher.patterns, ["node_modules", "*.tmp", "Library/Caches", "Projects/*/build"])
+        XCTAssertTrue(matcher.excludes(relativePath: "node_modules"))
+        XCTAssertTrue(matcher.excludes(relativePath: "Projects/app/node_modules"))
+        XCTAssertTrue(matcher.excludes(relativePath: "Documents/draft.tmp"))
+        XCTAssertTrue(matcher.excludes(relativePath: "Library/Caches"))
+        XCTAssertTrue(matcher.excludes(relativePath: "Projects/app/build"))
+        XCTAssertFalse(matcher.excludes(relativePath: "Projects/app/src/build.swift"))
+        XCTAssertFalse(matcher.excludes(relativePath: "Documents/Library/Caches"))
+        XCTAssertFalse(matcher.excludes(relativePath: "Library/Preferences"))
+        XCTAssertFalse(matcher.excludes(relativePath: "node_modules_notes.txt"))
+        XCTAssertFalse(ExclusionMatcher(patterns: []).excludes(relativePath: "anything"))
+    }
+
+    func testRunSkipsExcludedFilesAndFolders() async throws {
+        let fixture = try await makeFixture(files: [
+            "keep.txt": "keep",
+            "app/node_modules/pkg/index.js": "skip",
+            "Library/Caches/blob.bin": "skip",
+            "Library/Preferences/settings.plist": "keep",
+            "scratch.tmp": "skip"
+        ])
+        defer { fixture.cleanUp() }
+        let job = fixture.job
+        var settings = fixture.settings
+        settings.excludePatterns = ["node_modules", "Library/Caches", "*.tmp"]
+
+        try await fixture.engine.run(job: job, settings: settings)
+
+        let uploadedKeys = Set(fixture.s3.putObjectInputs.compactMap(\.key))
+        XCTAssertEqual(uploadedKeys, ["keep.txt", "Library/Preferences/settings.plist"])
+        await MainActor.run {
+            XCTAssertEqual(job.status, .completed)
+            XCTAssertEqual(job.discoveryEstimatedFiles, 2)
+        }
+    }
+
+    func testSettingsDefaultExcludesDecodeForOlderSettings() throws {
+        let legacyJSON = Data(#"{"awsRegion":"us-east-1","bucket":"b","sourcePath":"/tmp/s"}"#.utf8)
+        let decoded = try JSONDecoder().decode(AppState.Settings.self, from: legacyJSON)
+        XCTAssertEqual(decoded.excludePatterns, AppState.Settings.defaultExcludePatterns)
+        XCTAssertFalse(decoded.allowUnversionedBucket)
+
+        var custom = decoded
+        custom.excludePatterns = []
+        custom.allowUnversionedBucket = true
+        let roundTripped = try JSONDecoder().decode(AppState.Settings.self, from: JSONEncoder().encode(custom))
+        XCTAssertEqual(roundTripped.excludePatterns, [])
+        XCTAssertTrue(roundTripped.allowUnversionedBucket)
     }
 
     // MARK: - Helpers

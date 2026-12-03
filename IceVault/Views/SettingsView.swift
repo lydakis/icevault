@@ -153,6 +153,22 @@ struct SettingsView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
 
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Exclude (one per line)")
+                            .font(.subheadline)
+                        TextEditor(text: excludePatternsBinding)
+                            .font(.system(.caption, design: .monospaced))
+                            .frame(minHeight: 60, maxHeight: 100)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6)
+                                    .stroke(Color.secondary.opacity(0.3))
+                            )
+                        Text("A name like node_modules or *.tmp skips matching files and folders anywhere. A path like Library/Caches skips that folder inside the source folder.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
                     HStack(alignment: .top, spacing: 10) {
                         Text("Scheduled backups can only read Documents, Desktop, Photos and other protected folders if IceVault has Full Disk Access.")
                             .font(.caption)
@@ -375,6 +391,15 @@ struct SettingsView: View {
             .padding(.vertical, 5)
             .foregroundStyle(color)
             .background(color.opacity(0.12), in: Capsule())
+    }
+
+    private var excludePatternsBinding: Binding<String> {
+        Binding(
+            get: { draft.excludePatterns.joined(separator: "\n") },
+            set: { newValue in
+                draft.excludePatterns = newValue.components(separatedBy: .newlines)
+            }
+        )
     }
 
     private func openFullDiskAccessSettings() {

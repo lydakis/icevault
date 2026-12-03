@@ -9,6 +9,7 @@ enum BackupEngineError: LocalizedError {
     case uploadsDeferred(pendingCount: Int, firstErrorDescription: String?)
     case sourceUnreadable(path: String, reason: String)
     case bucketVersioningNotEnabled(bucket: String, state: BucketVersioningState)
+    case anotherBackupRunning
 
     var errorDescription: String? {
         switch self {
@@ -24,6 +25,8 @@ enum BackupEngineError: LocalizedError {
                 return "Backup finished scanning, but \(normalizedPendingCount) file(s) remain pending after upload failures."
             }
             return "Backup finished scanning, but \(normalizedPendingCount) file(s) remain pending after upload failures. First error: \(firstErrorDescription)"
+        case .anotherBackupRunning:
+            return "Another IceVault backup is already running, so this one was skipped."
         case .sourceUnreadable(let path, let reason):
             return "IceVault can't read the source folder \(path) (\(reason)). Give IceVault Full Disk Access in System Settings > Privacy & Security, then run the backup again."
         case .bucketVersioningNotEnabled(let bucket, let state):
@@ -49,6 +52,9 @@ final class BackupEngine: @unchecked Sendable {
     private static let scanSyncBatchSize = 128
     private static let discoveryProgressUpdateBatchSize = 128
     private static let remoteAuditBatchSize = 256
+    /// Each uploaded file's S3 copy is re-checked at most this often. Checking every file on every
+    /// daily run costs one HEAD request per file per day, which for large backups exceeds storage costs.
+    static let remoteAuditInterval: TimeInterval = 30 * 24 * 60 * 60
     private static let maximumAggregateMultipartWorkers = 64
     private static let pendingPlanBufferOverrideEnvironmentKey = "ICEVAULT_MAX_BUFFERED_PENDING_PLANS"
 
@@ -490,6 +496,10 @@ final class BackupEngine: @unchecked Sendable {
         do {
             try validate(settings: settings, sourceRoot: sourceRoot, bucket: bucket)
             let database = try resolveDatabase()
+            guard let runLock = try BackupRunLock.acquire(at: Self.runLockURL(for: database)) else {
+                throw BackupEngineError.anotherBackupRunning
+            }
+            defer { runLock.release() }
             let glacierClient = try glacierClientFactory(
                 settings.awsAccessKey,
                 settings.awsSecretKey,
@@ -525,12 +535,14 @@ final class BackupEngine: @unchecked Sendable {
             }
 
             try Task.checkCancellation()
+            let exclusions = ExclusionMatcher(patterns: settings.excludePatterns)
             let sourceRootURL = URL(fileURLWithPath: sourceRoot, isDirectory: true)
             let discoveryEstimate: FileScanner.InventoryStats?
             do {
                 discoveryEstimate = try scanner.inventoryStats(
                     sourceRoot: sourceRoot,
                     includeHiddenFiles: settings.includeHiddenFiles,
+                    exclusions: exclusions,
                     abortCheck: { try Task.checkCancellation() }
                 )
             } catch is CancellationError {
@@ -597,6 +609,7 @@ final class BackupEngine: @unchecked Sendable {
                         try await scanner.scanMetadata(
                             sourceRoot: sourceRoot,
                             includeHiddenFiles: settings.includeHiddenFiles,
+                            exclusions: exclusions,
                             issues: scanIssues
                         ) { record in
                             try Task.checkCancellation()
@@ -742,6 +755,11 @@ final class BackupEngine: @unchecked Sendable {
             }
             throw error
         }
+    }
+
+    static func runLockURL(for database: DatabaseService) -> URL {
+        database.databaseURL.deletingLastPathComponent()
+            .appendingPathComponent(database.databaseURL.lastPathComponent + ".backup.lock")
     }
 
     private func resolveDatabase() throws -> DatabaseService {
@@ -1305,13 +1323,15 @@ final class BackupEngine: @unchecked Sendable {
         onPendingPlansBatch: (([PendingUploadPlan]) async throws -> Void)? = nil
     ) async throws {
         var lastRelativePath: String?
+        let notVerifiedSince = Date().addingTimeInterval(-Self.remoteAuditInterval)
 
         while true {
             let uploadedFiles = try database.uploadedFiles(
                 for: sourceRoot,
                 afterRelativePath: lastRelativePath,
                 limit: Self.remoteAuditBatchSize,
-                uploadedBefore: uploadedBefore
+                uploadedBefore: uploadedBefore,
+                notVerifiedSince: notVerifiedSince
             )
 
             guard !uploadedFiles.isEmpty else {
@@ -1344,6 +1364,7 @@ final class BackupEngine: @unchecked Sendable {
 
             let auditTargetsByRecordID = Dictionary(uniqueKeysWithValues: auditTargets.map { ($0.recordID, $0) })
             var pendingPlansFromBatch: [PendingUploadPlan] = []
+            var verifiedRecordIDs: [Int64] = []
 
             try await BoundedTaskRunner.run(
                 inputs: auditTargets,
@@ -1359,7 +1380,7 @@ final class BackupEngine: @unchecked Sendable {
                 onSuccess: { outcome in
                     switch outcome.result {
                     case .valid:
-                        break
+                        verifiedRecordIDs.append(outcome.recordID)
                     case .inaccessible:
                         // Usually the IAM policy lacks s3:GetObject or s3:ListBucket, so the
                         // check can't tell whether the backup copy still exists. Report it.
@@ -1372,6 +1393,8 @@ final class BackupEngine: @unchecked Sendable {
                     }
                 }
             )
+
+            try database.markRemoteVerified(ids: verifiedRecordIDs)
 
             if !pendingPlansFromBatch.isEmpty {
                 let orderedPendingPlans = pendingPlansFromBatch.sorted { lhs, rhs in
