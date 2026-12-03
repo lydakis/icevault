@@ -1,4 +1,5 @@
 import Foundation
+import KeychainAccess
 import XCTest
 @testable import IceVault
 
@@ -41,6 +42,28 @@ final class KeychainServiceTests: XCTestCase {
         XCTAssertNil(try service.loadCredentials())
     }
 
+    func testLoadReportsLockedKeychainInsteadOfMissingCredentials() throws {
+        // errSecInteractionNotAllowed is what a scheduled run gets while the login keychain is locked.
+        let service = KeychainService(keychain: FailingKeychainStore(status: .interactionNotAllowed))
+
+        XCTAssertThrowsError(try service.loadCredentials()) { error in
+            XCTAssertEqual(error as? KeychainServiceError, .keychainLocked)
+            XCTAssertTrue(error.localizedDescription.contains("Keychain is locked"))
+        }
+    }
+
+    func testLoadReportsOtherKeychainFailures() throws {
+        let service = KeychainService(keychain: FailingKeychainStore(status: .authFailed))
+
+        XCTAssertThrowsError(try service.loadCredentials()) { error in
+            guard case .keychainUnavailable(let reason)? = error as? KeychainServiceError else {
+                return XCTFail("Expected keychainUnavailable, got \(error)")
+            }
+            XCTAssertTrue(reason.contains("\(Status.authFailed.rawValue)"))
+            XCTAssertTrue((error as? KeychainServiceError)?.isKeychainAccessFailure == true)
+        }
+    }
+
     func testSaveRejectsEmptyCredentials() throws {
         let service = KeychainService(keychain: InMemoryKeychainStore())
 
@@ -67,5 +90,25 @@ private final class InMemoryKeychainStore: KeychainStore {
 
     func remove(_ key: String) throws {
         values.removeValue(forKey: key)
+    }
+}
+
+private final class FailingKeychainStore: KeychainStore {
+    private let status: Status
+
+    init(status: Status) {
+        self.status = status
+    }
+
+    func set(_ value: String, key: String) throws {
+        throw status
+    }
+
+    func get(_ key: String) throws -> String? {
+        throw status
+    }
+
+    func remove(_ key: String) throws {
+        throw status
     }
 }

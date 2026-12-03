@@ -49,11 +49,27 @@ struct AWSCredentials: Equatable, Sendable {
 
 enum KeychainServiceError: LocalizedError, Equatable {
     case incompleteCredentials
+    case keychainLocked
+    case keychainUnavailable(String)
 
     var errorDescription: String? {
         switch self {
         case .incompleteCredentials:
             return "Both AWS access key and secret key are required."
+        case .keychainLocked:
+            return "Couldn't read the AWS keys because the macOS Keychain is locked. Log in to the Mac (or unlock the login keychain in Keychain Access) and run the backup again; scheduled backups will retry on their next run."
+        case .keychainUnavailable(let reason):
+            return "Couldn't read the AWS keys from the macOS Keychain (\(reason)). Open IceVault Settings and save the keys again."
+        }
+    }
+
+    /// True when the Keychain itself couldn't be read, as opposed to keys that are missing or incomplete.
+    var isKeychainAccessFailure: Bool {
+        switch self {
+        case .keychainLocked, .keychainUnavailable:
+            return true
+        case .incompleteCredentials:
+            return false
         }
     }
 }
@@ -87,8 +103,8 @@ final class KeychainService {
     }
 
     func loadCredentials() throws -> AWSCredentials? {
-        let accessKey = try keychain.get(Keys.accessKey)?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let secretKey = try keychain.get(Keys.secretKey)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let accessKey = try read(Keys.accessKey)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let secretKey = try read(Keys.secretKey)?.trimmingCharacters(in: .whitespacesAndNewlines)
 
         let normalizedAccessKey = accessKey ?? ""
         let normalizedSecretKey = secretKey ?? ""
@@ -105,6 +121,26 @@ final class KeychainService {
             accessKey: normalizedAccessKey,
             secretKey: normalizedSecretKey
         )
+    }
+
+    /// Reads one value, turning Keychain status errors into errors that say what went wrong.
+    /// A locked Keychain (for example, a scheduled run while the login keychain is locked) reports
+    /// `errSecInteractionNotAllowed`, which must not look like "no credentials saved".
+    private func read(_ key: String) throws -> String? {
+        do {
+            return try keychain.get(key)
+        } catch let status as Status {
+            throw Self.accessError(for: status)
+        }
+    }
+
+    static func accessError(for status: Status) -> KeychainServiceError {
+        switch status {
+        case .interactionNotAllowed:
+            return .keychainLocked
+        default:
+            return .keychainUnavailable("\(status.description), OSStatus \(status.rawValue)")
+        }
     }
 
     func deleteCredentials() throws {
