@@ -15,6 +15,10 @@ struct FileRecord: Codable, FetchableRecord, MutablePersistableRecord, Identifia
     var uploadedAt: Date?
     var storageClass: String
     var scanToken: String?
+    /// When the remote audit last confirmed the S3 object matches. Reset whenever the file is re-uploaded.
+    var remoteVerifiedAt: Date?
+    /// The bucket that remote audit checked, so switching buckets forces a fresh check.
+    var remoteVerifiedBucket: String?
 
     init(
         id: Int64? = nil,
@@ -26,7 +30,9 @@ struct FileRecord: Codable, FetchableRecord, MutablePersistableRecord, Identifia
         glacierKey: String = "",
         uploadedAt: Date? = nil,
         storageClass: String = FileRecord.deepArchiveStorageClass,
-        scanToken: String? = nil
+        scanToken: String? = nil,
+        remoteVerifiedAt: Date? = nil,
+        remoteVerifiedBucket: String? = nil
     ) {
         self.id = id
         self.sourcePath = sourcePath
@@ -38,6 +44,8 @@ struct FileRecord: Codable, FetchableRecord, MutablePersistableRecord, Identifia
         self.uploadedAt = uploadedAt
         self.storageClass = storageClass
         self.scanToken = scanToken
+        self.remoteVerifiedAt = remoteVerifiedAt
+        self.remoteVerifiedBucket = remoteVerifiedBucket
     }
 
     mutating func didInsert(_ inserted: InsertionSuccess) {
@@ -55,5 +63,7 @@ struct FileRecord: Codable, FetchableRecord, MutablePersistableRecord, Identifia
         case uploadedAt
         case storageClass
         case scanToken
+        case remoteVerifiedAt
+        case remoteVerifiedBucket
     }
 }

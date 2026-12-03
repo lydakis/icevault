@@ -73,6 +73,9 @@ struct HistoryView: View {
                 endPoint: .bottomTrailing
             )
         )
+        .onAppear {
+            appState.reloadHistoryFromStorage()
+        }
     }
 
     private var historySummaryCards: some View {
@@ -166,6 +169,13 @@ struct HistoryView: View {
                 )
                 .font(.subheadline)
                 .foregroundStyle(.orange)
+            }
+
+            ForEach(entry.warnings, id: \.self) { warning in
+                Label(warning, systemImage: "exclamationmark.triangle.fill")
+                    .font(.subheadline)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
         .padding(14)

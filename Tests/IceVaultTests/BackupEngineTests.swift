@@ -3060,6 +3060,8 @@ private final class StreamingOnlyFileScanner: FileScanner, @unchecked Sendable {
     override func scanMetadata(
         sourceRoot: String,
         includeHiddenFiles _: Bool,
+        exclusions _: ExclusionMatcher? = nil,
+        issues _: ScanIssueCollector? = nil,
         onRecord: @escaping (FileRecord) async throws -> Void
     ) async throws {
         metadataScanCallCount += 1
@@ -3146,6 +3148,8 @@ private final class GatedAfterFirstRecordScanner: FileScanner, @unchecked Sendab
     override func scanMetadata(
         sourceRoot: String,
         includeHiddenFiles _: Bool,
+        exclusions _: ExclusionMatcher? = nil,
+        issues _: ScanIssueCollector? = nil,
         onRecord: @escaping (FileRecord) async throws -> Void
     ) async throws {
         guard !records.isEmpty else {
@@ -3219,6 +3223,8 @@ private final class CompletionSignalingStreamingScanner: FileScanner, @unchecked
     override func scanMetadata(
         sourceRoot: String,
         includeHiddenFiles _: Bool,
+        exclusions _: ExclusionMatcher? = nil,
+        issues _: ScanIssueCollector? = nil,
         onRecord: @escaping (FileRecord) async throws -> Void
     ) async throws {
         defer { scanCompletionSemaphore.signal() }

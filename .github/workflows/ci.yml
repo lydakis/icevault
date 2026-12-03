@@ -1,0 +1,40 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Build and test (${{ matrix.deps }} deps)
+    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        deps: [pinned, latest]
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Toolchain
+        run: |
+          xcodebuild -version
+          swift --version
+
+      - name: Update dependencies to latest allowed
+        if: matrix.deps == 'latest'
+        run: |
+          swift package update
+          git diff --stat Package.resolved || true
+          grep -A4 -E '"identity" : "(aws-sdk-swift|grdb.swift|keychainaccess)"' Package.resolved
+
+      - name: Build
+        run: swift build --disable-sandbox
+
+      - name: Test
+        run: swift test --disable-sandbox

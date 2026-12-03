@@ -1256,3 +1256,237 @@ private final class AppStateLoginRunnerRecorder: @unchecked Sendable {
         return -1
     }
 }
+
+// MARK: - Daily reliability
+
+extension AppStateTests {
+    func testStartManualBackupReturnsNilWhenSSOLoginRequiredDespiteEarlierSuccess() async throws {
+        let (userDefaults, suiteName) = makeUserDefaults()
+        defer { clearUserDefaults(userDefaults, suiteName: suiteName) }
+
+        let home = try makeTemporaryDirectory(prefix: "IceVaultTests-AppState-HeadlessSSO")
+        defer { try? FileManager.default.removeItem(at: home) }
+        try writeSSOProfile(named: "dev", startURL: "https://example.awsapps.com/start", in: home)
+
+        let monitor = SSOTokenMonitor(
+            fileManager: TestHomeFileManager(homeDirectory: home),
+            userDefaults: userDefaults,
+            autoStart: false
+        )
+        let appState = makeAppState(userDefaults: userDefaults, ssoTokenMonitor: monitor)
+        appState.updateSettings(
+            AppState.Settings(
+                awsRegion: "us-east-1",
+                authenticationMethod: .ssoProfile,
+                ssoProfileName: "dev",
+                bucket: "bucket",
+                sourcePath: "/tmp/source"
+            )
+        )
+        // A successful run from a previous day must not be reported as tonight's result.
+        appState.history = [makeCompletedEntry(at: Date().addingTimeInterval(-86_400))]
+
+        let entry = await appState.startManualBackup()
+
+        XCTAssertNil(entry)
+        let outcome = HeadlessBackupOutcome.evaluate(
+            entry: entry,
+            authenticationPromptMessage: appState.authenticationPromptMessage
+        )
+        XCTAssertEqual(outcome.exitCode, 1)
+        guard case .failed(let message) = outcome else {
+            return XCTFail("Expected a failed outcome, got \(outcome)")
+        }
+        XCTAssertTrue(message.contains("aws sso login --profile dev"))
+    }
+
+    func testBackupOverdueMessageFollowsSchedule() throws {
+        let (userDefaults, suiteName) = makeUserDefaults()
+        defer { clearUserDefaults(userDefaults, suiteName: suiteName) }
+
+        let appState = makeAppState(userDefaults: userDefaults)
+        let now = Date()
+        appState.updateSettings(
+            AppState.Settings(
+                awsRegion: "us-east-1",
+                bucket: "bucket",
+                sourcePath: "/tmp/source",
+                scheduledBackupsEnabled: false
+            )
+        )
+        appState.history = [makeCompletedEntry(at: now.addingTimeInterval(-10 * 86_400))]
+        XCTAssertNil(appState.backupOverdueMessage(now: now), "No schedule means no overdue warning")
+
+        appState.updateSettings(
+            AppState.Settings(
+                awsRegion: "us-east-1",
+                bucket: "bucket",
+                sourcePath: "/tmp/source",
+                scheduledBackupsEnabled: true,
+                scheduleInterval: .daily
+            )
+        )
+        XCTAssertEqual(appState.backupOverdueMessage(now: now), "Last successful backup was 10 days ago.")
+
+        appState.history = [makeCompletedEntry(at: now.addingTimeInterval(-30 * 3600))]
+        XCTAssertNil(appState.backupOverdueMessage(now: now), "30 hours is within the 48 hour grace period")
+
+        appState.updateSettings(
+            AppState.Settings(
+                awsRegion: "us-east-1",
+                bucket: "bucket",
+                sourcePath: "/tmp/source",
+                scheduledBackupsEnabled: true,
+                scheduleInterval: .weekly
+            )
+        )
+        appState.history = [makeCompletedEntry(at: now.addingTimeInterval(-10 * 86_400))]
+        XCTAssertNil(appState.backupOverdueMessage(now: now), "Weekly schedule allows two weeks")
+    }
+
+    func testBackupOverdueWithEmptyHistoryCountsFromWhenSchedulingWasEnabled() throws {
+        let (userDefaults, suiteName) = makeUserDefaults()
+        defer { clearUserDefaults(userDefaults, suiteName: suiteName) }
+
+        let appState = makeAppState(userDefaults: userDefaults)
+        let now = Date()
+        appState.updateSettings(
+            AppState.Settings(
+                awsRegion: "us-east-1",
+                bucket: "bucket",
+                sourcePath: "/tmp/source",
+                scheduledBackupsEnabled: true,
+                scheduleInterval: .daily
+            )
+        )
+        appState.history = []
+        XCTAssertNil(appState.backupOverdueMessage(now: now), "No reference date yet")
+
+        userDefaults.set(now.addingTimeInterval(-3 * 86_400), forKey: AppState.scheduledBackupsEnabledAtKey)
+        XCTAssertEqual(appState.backupOverdueMessage(now: now), "No backup has completed successfully yet.")
+
+        userDefaults.set(now.addingTimeInterval(-3600), forKey: AppState.scheduledBackupsEnabledAtKey)
+        XCTAssertNil(appState.backupOverdueMessage(now: now), "Within the grace period after enabling")
+    }
+
+    func testCheckBackupHealthReloadsHistoryAndNotifiesOncePerDay() async throws {
+        let (userDefaults, suiteName) = makeUserDefaults()
+        defer { clearUserDefaults(userDefaults, suiteName: suiteName) }
+
+        let notifier = RecordingBackupNotifier()
+        let appState = AppState(
+            userDefaults: userDefaults,
+            backupEngine: BackupEngine(
+                scanner: FileScanner(),
+                fileManager: .default,
+                database: nil,
+                databaseFactory: { throw CocoaError(.fileNoSuchFile) }
+            ),
+            keychainService: KeychainService(keychain: InMemoryKeychainStore()),
+            launchAgent: LaunchAgent(launchctlRunner: { _, _ in 0 }),
+            ssoTokenMonitor: SSOTokenMonitor(userDefaults: userDefaults, autoStart: false),
+            backupNotifier: notifier
+        )
+        appState.updateSettings(
+            AppState.Settings(
+                awsRegion: "us-east-1",
+                bucket: "bucket",
+                sourcePath: "/tmp/source",
+                scheduledBackupsEnabled: true,
+                scheduleInterval: .daily
+            )
+        )
+
+        let now = Date()
+        // Another process (the scheduled run) writes history directly to storage.
+        let staleEntry = makeCompletedEntry(at: now.addingTimeInterval(-5 * 86_400))
+        userDefaults.set(try JSONEncoder().encode([staleEntry]), forKey: "IceVault.history")
+
+        await appState.checkBackupHealth(now: now)
+        XCTAssertEqual(appState.history.map(\.id), [staleEntry.id])
+        var notifications = await notifier.titles
+        XCTAssertEqual(notifications, ["IceVault: backups are overdue"])
+
+        await appState.checkBackupHealth(now: now.addingTimeInterval(3600))
+        notifications = await notifier.titles
+        XCTAssertEqual(notifications.count, 1, "At most one overdue notification per day")
+
+        await appState.checkBackupHealth(now: now.addingTimeInterval(25 * 3600))
+        notifications = await notifier.titles
+        XCTAssertEqual(notifications.count, 2)
+
+        // A fresh successful run recorded by another process clears the warning.
+        let freshEntry = makeCompletedEntry(at: now.addingTimeInterval(50 * 3600))
+        userDefaults.set(try JSONEncoder().encode([freshEntry, staleEntry]), forKey: "IceVault.history")
+        await appState.checkBackupHealth(now: now.addingTimeInterval(51 * 3600))
+        notifications = await notifier.titles
+        XCTAssertEqual(notifications.count, 2)
+        XCTAssertNil(appState.backupOverdueMessage(now: now.addingTimeInterval(51 * 3600)))
+    }
+
+    func testManualBackupKeepsHistoryWrittenByScheduledRun() async throws {
+        let (userDefaults, suiteName) = makeUserDefaults()
+        defer { clearUserDefaults(userDefaults, suiteName: suiteName) }
+
+        let sourceRoot = try makeTemporaryDirectory(prefix: "IceVaultTests-AppState-MergeSource")
+        defer { try? FileManager.default.removeItem(at: sourceRoot) }
+        try Data("merge".utf8).write(to: sourceRoot.appendingPathComponent("file.txt"))
+
+        let databaseDirectory = try makeTemporaryDirectory(prefix: "IceVaultTests-AppState-MergeDB")
+        defer { try? FileManager.default.removeItem(at: databaseDirectory) }
+        let database = try DatabaseService(databaseURL: databaseDirectory.appendingPathComponent("icevault.sqlite"))
+        let mockS3 = MockAppStateS3Client()
+        let backupEngine = BackupEngine(
+            scanner: FileScanner(),
+            fileManager: .default,
+            database: database,
+            glacierClientFactory: { _, _, _, _, db in
+                GlacierClient(s3Client: mockS3, database: db)
+            }
+        )
+        let appState = AppState(
+            userDefaults: userDefaults,
+            backupEngine: backupEngine,
+            keychainService: KeychainService(
+                keychain: InMemoryKeychainStore(values: ["aws.access_key": "access", "aws.secret_key": "secret"])
+            ),
+            launchAgent: LaunchAgent(launchctlRunner: { _, _ in 0 }),
+            ssoTokenMonitor: SSOTokenMonitor(userDefaults: userDefaults, autoStart: false)
+        )
+        appState.updateSettings(
+            AppState.Settings(awsRegion: "us-east-1", bucket: "bucket", sourcePath: sourceRoot.path)
+        )
+        XCTAssertTrue(appState.history.isEmpty)
+
+        // The scheduled run (a separate process) records a result after this app launched.
+        let scheduledEntry = makeCompletedEntry(at: Date().addingTimeInterval(-3600))
+        userDefaults.set(try JSONEncoder().encode([scheduledEntry]), forKey: "IceVault.history")
+
+        let entry = await appState.startManualBackup()
+
+        XCTAssertEqual(entry?.status, .completed)
+        XCTAssertEqual(appState.history.map(\.id), [try XCTUnwrap(entry?.id), scheduledEntry.id])
+    }
+
+    private func makeCompletedEntry(at date: Date) -> BackupHistoryEntry {
+        BackupHistoryEntry(
+            id: UUID(),
+            startedAt: date.addingTimeInterval(-60),
+            completedAt: date,
+            filesUploaded: 1,
+            bytesUploaded: 1,
+            status: .completed,
+            sourceRoot: "/tmp/source",
+            bucket: "bucket",
+            error: nil
+        )
+    }
+}
+
+private actor RecordingBackupNotifier: BackupNotifying {
+    private(set) var titles: [String] = []
+
+    func notify(identifier: String, title: String, body: String) async {
+        titles.append(title)
+    }
+}

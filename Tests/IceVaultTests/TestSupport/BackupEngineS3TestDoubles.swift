@@ -13,6 +13,15 @@ final class MockBackupEngineS3Client: GlacierS3Client {
     var headObjectErrorsByKey: [String: Error] = [:]
     var defaultHeadObjectOutput = HeadObjectOutput()
     var defaultHeadObjectError: Error?
+    var bucketVersioningStatus: S3ClientTypes.BucketVersioningStatus? = .enabled
+    var bucketVersioningError: Error?
+
+    func getBucketVersioning(input: GetBucketVersioningInput) async throws -> GetBucketVersioningOutput {
+        if let bucketVersioningError {
+            throw bucketVersioningError
+        }
+        return GetBucketVersioningOutput(status: bucketVersioningStatus)
+    }
 
     func createMultipartUpload(input: CreateMultipartUploadInput) async throws -> CreateMultipartUploadOutput {
         CreateMultipartUploadOutput(uploadId: "upload-id")
@@ -471,22 +480,22 @@ enum DeterministicFailureS3Error: Error {
 }
 
 struct MockHTTPStatusCodeError: Error, HTTPError, LocalizedError, AWSServiceError, CustomStringConvertible, CustomDebugStringConvertible {
-    let httpResponse: HTTPResponse
-    private let detailMessage: String?
-    private let awsErrorCode: String?
-
-    var typeName: String? { awsErrorCode }
-    var message: String? { detailMessage }
-    var requestID: String? { nil }
+    // Stored and settable: newer smithy-swift versions require settable
+    // `httpResponse`, `typeName` and `message` on HTTPError/ServiceError.
+    var httpResponse: HTTPResponse
+    var typeName: String?
+    var message: String?
+    var requestID: String?
 
     init(statusCode: HTTPStatusCode, message: String? = nil, awsErrorCode: String? = nil) {
         self.httpResponse = HTTPResponse(statusCode: statusCode)
-        detailMessage = message
-        self.awsErrorCode = awsErrorCode
+        self.message = message
+        self.typeName = awsErrorCode
+        self.requestID = nil
     }
 
     var errorDescription: String? {
-        detailMessage
+        message
     }
 
     var description: String {

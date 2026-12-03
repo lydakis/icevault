@@ -37,6 +37,8 @@ final class BackupJob: ObservableObject, Identifiable {
     @Published var deferredUploadRetryPassCount: Int
     @Published var deferredUploadLastError: String?
     @Published var isRetryingDeferredUploads: Bool
+    /// Problems that did not stop the backup but mean it may be incomplete (for example, unreadable folders).
+    @Published var warnings: [String]
 
     init(
         id: UUID = UUID(),
@@ -59,7 +61,8 @@ final class BackupJob: ObservableObject, Identifiable {
         deferredUploadPendingFiles: Int = 0,
         deferredUploadRetryPassCount: Int = 0,
         deferredUploadLastError: String? = nil,
-        isRetryingDeferredUploads: Bool = false
+        isRetryingDeferredUploads: Bool = false,
+        warnings: [String] = []
     ) {
         self.id = id
         self.sourceRoot = sourceRoot
@@ -83,6 +86,7 @@ final class BackupJob: ObservableObject, Identifiable {
         self.deferredUploadRetryPassCount = max(deferredUploadRetryPassCount, 0)
         self.deferredUploadLastError = deferredUploadLastError
         self.isRetryingDeferredUploads = isRetryingDeferredUploads
+        self.warnings = warnings
     }
 
     var isRunning: Bool {
@@ -213,6 +217,14 @@ final class BackupJob: ObservableObject, Identifiable {
         completedAt = Date()
     }
 
+    func addWarning(_ message: String) {
+        let normalized = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalized.isEmpty, !warnings.contains(normalized) else {
+            return
+        }
+        warnings.append(normalized)
+    }
+
     func resetDeferredUploadTelemetry() {
         deferredUploadFailureCount = 0
         deferredUploadPendingFiles = 0
@@ -259,7 +271,8 @@ final class BackupJob: ObservableObject, Identifiable {
             deferredUploadFailureCount: max(deferredUploadFailureCount, 0),
             deferredUploadPendingFiles: max(deferredUploadPendingFiles, 0),
             deferredUploadRetryPassCount: max(deferredUploadRetryPassCount, 0),
-            deferredUploadLastError: deferredUploadLastError
+            deferredUploadLastError: deferredUploadLastError,
+            warnings: warnings
         )
     }
 
@@ -282,6 +295,7 @@ struct BackupHistoryEntry: Identifiable, Codable {
     let deferredUploadPendingFiles: Int
     let deferredUploadRetryPassCount: Int
     let deferredUploadLastError: String?
+    let warnings: [String]
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -298,6 +312,7 @@ struct BackupHistoryEntry: Identifiable, Codable {
         case deferredUploadPendingFiles
         case deferredUploadRetryPassCount
         case deferredUploadLastError
+        case warnings
     }
 
     init(
@@ -313,7 +328,8 @@ struct BackupHistoryEntry: Identifiable, Codable {
         deferredUploadFailureCount: Int = 0,
         deferredUploadPendingFiles: Int = 0,
         deferredUploadRetryPassCount: Int = 0,
-        deferredUploadLastError: String? = nil
+        deferredUploadLastError: String? = nil,
+        warnings: [String] = []
     ) {
         self.id = id
         self.startedAt = startedAt
@@ -328,6 +344,7 @@ struct BackupHistoryEntry: Identifiable, Codable {
         self.deferredUploadPendingFiles = max(deferredUploadPendingFiles, 0)
         self.deferredUploadRetryPassCount = max(deferredUploadRetryPassCount, 0)
         self.deferredUploadLastError = deferredUploadLastError
+        self.warnings = warnings
     }
 
     init(from decoder: Decoder) throws {
@@ -360,6 +377,7 @@ struct BackupHistoryEntry: Identifiable, Codable {
             0
         )
         deferredUploadLastError = try container.decodeIfPresent(String.self, forKey: .deferredUploadLastError)
+        warnings = try container.decodeIfPresent([String].self, forKey: .warnings) ?? []
     }
 
     func encode(to encoder: Encoder) throws {
@@ -378,6 +396,13 @@ struct BackupHistoryEntry: Identifiable, Codable {
         try container.encode(deferredUploadPendingFiles, forKey: .deferredUploadPendingFiles)
         try container.encode(deferredUploadRetryPassCount, forKey: .deferredUploadRetryPassCount)
         try container.encodeIfPresent(deferredUploadLastError, forKey: .deferredUploadLastError)
+        if !warnings.isEmpty {
+            try container.encode(warnings, forKey: .warnings)
+        }
+    }
+
+    var hasWarnings: Bool {
+        !warnings.isEmpty
     }
 
     var fileCount: Int {

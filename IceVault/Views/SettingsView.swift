@@ -122,6 +122,13 @@ struct SettingsView: View {
                         }
                     }
                     .pickerStyle(.menu)
+
+                    Toggle("Allow buckets without versioning (not recommended)", isOn: $draft.allowUnversionedBucket)
+                    Text(draft.allowUnversionedBucket
+                        ? "Backups will run even if the bucket keeps no old versions. A changed or corrupted file then overwrites its only backup copy."
+                        : "Backups stop if bucket versioning is off, so a changed or corrupted file can't overwrite its only backup copy.")
+                        .font(.caption)
+                        .foregroundStyle(draft.allowUnversionedBucket ? .orange : .secondary)
                 }
 
                 settingsCard(title: "Source & Filters", systemImage: "folder.badge.gearshape") {
@@ -145,6 +152,35 @@ struct SettingsView: View {
                         : "Hidden dotfiles are ignored by default to avoid backing up local app metadata.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Exclude (one per line)")
+                            .font(.subheadline)
+                        TextEditor(text: excludePatternsBinding)
+                            .font(.system(.caption, design: .monospaced))
+                            .frame(minHeight: 60, maxHeight: 100)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6)
+                                    .stroke(Color.secondary.opacity(0.3))
+                            )
+                        Text("A name like node_modules or *.tmp skips matching files and folders anywhere. A path like Library/Caches skips that folder inside the source folder.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    HStack(alignment: .top, spacing: 10) {
+                        Text("Scheduled backups can only read Documents, Desktop, Photos and other protected folders if IceVault has Full Disk Access.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        Spacer()
+
+                        Button("Open Full Disk Access…") {
+                            openFullDiskAccessSettings()
+                        }
+                    }
                 }
 
                 settingsCard(title: "Transfer Performance", systemImage: "speedometer") {
@@ -355,6 +391,22 @@ struct SettingsView: View {
             .padding(.vertical, 5)
             .foregroundStyle(color)
             .background(color.opacity(0.12), in: Capsule())
+    }
+
+    private var excludePatternsBinding: Binding<String> {
+        Binding(
+            get: { draft.excludePatterns.joined(separator: "\n") },
+            set: { newValue in
+                draft.excludePatterns = newValue.components(separatedBy: .newlines)
+            }
+        )
+    }
+
+    private func openFullDiskAccessSettings() {
+        guard let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") else {
+            return
+        }
+        NSWorkspace.shared.open(url)
     }
 
     private var regionOptions: [String] {

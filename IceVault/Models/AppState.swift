@@ -30,6 +30,8 @@ final class AppState: ObservableObject {
         static let defaultManualMaxBufferedPendingPlans = 1024
         static let minimumBufferedPendingPlans = 128
         static let maximumBufferedPendingPlans = 32_768
+        /// Folders that churn constantly and can be rebuilt, so backing them up only adds cost.
+        static let defaultExcludePatterns = ["node_modules", "Library/Caches"]
 
         enum AuthenticationMethod: String, Codable, CaseIterable, Identifiable {
             case staticKeys
@@ -85,6 +87,11 @@ final class AppState: ObservableObject {
         var maxConcurrentFileUploads: Int = Settings.defaultMaxConcurrentFileUploads
         var maxConcurrentMultipartPartUploads: Int = Settings.defaultMaxConcurrentMultipartPartUploads
         var maxBufferedPendingPlans: Int? = Settings.defaultMaxBufferedPendingPlans
+        /// When false (the default), backups refuse to run against a bucket without versioning, because a
+        /// changed or corrupted local file would otherwise overwrite the only copy in S3.
+        var allowUnversionedBucket: Bool = false
+        /// See `ExclusionMatcher` for the pattern rules.
+        var excludePatterns: [String] = Settings.defaultExcludePatterns
 
         enum CodingKeys: String, CodingKey {
             case awsRegion
@@ -99,6 +106,8 @@ final class AppState: ObservableObject {
             case maxConcurrentFileUploads
             case maxConcurrentMultipartPartUploads
             case maxBufferedPendingPlans
+            case allowUnversionedBucket
+            case excludePatterns
         }
 
         init(
@@ -116,7 +125,9 @@ final class AppState: ObservableObject {
             includeHiddenFiles: Bool = false,
             maxConcurrentFileUploads: Int = Settings.defaultMaxConcurrentFileUploads,
             maxConcurrentMultipartPartUploads: Int = Settings.defaultMaxConcurrentMultipartPartUploads,
-            maxBufferedPendingPlans: Int? = Settings.defaultMaxBufferedPendingPlans
+            maxBufferedPendingPlans: Int? = Settings.defaultMaxBufferedPendingPlans,
+            allowUnversionedBucket: Bool = false,
+            excludePatterns: [String] = Settings.defaultExcludePatterns
         ) {
             self.awsAccessKey = awsAccessKey
             self.awsSecretKey = awsSecretKey
@@ -133,6 +144,8 @@ final class AppState: ObservableObject {
             self.maxConcurrentFileUploads = Self.clampFileUploadConcurrency(maxConcurrentFileUploads)
             self.maxConcurrentMultipartPartUploads = Self.clampMultipartPartConcurrency(maxConcurrentMultipartPartUploads)
             self.maxBufferedPendingPlans = Self.clampBufferedPendingPlans(maxBufferedPendingPlans)
+            self.allowUnversionedBucket = allowUnversionedBucket
+            self.excludePatterns = excludePatterns
         }
 
         init(from decoder: Decoder) throws {
@@ -159,6 +172,9 @@ final class AppState: ObservableObject {
             maxBufferedPendingPlans = Self.clampBufferedPendingPlans(
                 try container.decodeIfPresent(Int.self, forKey: .maxBufferedPendingPlans)
             )
+            allowUnversionedBucket = try container.decodeIfPresent(Bool.self, forKey: .allowUnversionedBucket) ?? false
+            excludePatterns = try container.decodeIfPresent([String].self, forKey: .excludePatterns)
+                ?? Self.defaultExcludePatterns
         }
 
         func encode(to encoder: Encoder) throws {
@@ -175,6 +191,8 @@ final class AppState: ObservableObject {
             try container.encode(maxConcurrentFileUploads, forKey: .maxConcurrentFileUploads)
             try container.encode(maxConcurrentMultipartPartUploads, forKey: .maxConcurrentMultipartPartUploads)
             try container.encodeIfPresent(maxBufferedPendingPlans, forKey: .maxBufferedPendingPlans)
+            try container.encode(allowUnversionedBucket, forKey: .allowUnversionedBucket)
+            try container.encode(excludePatterns, forKey: .excludePatterns)
         }
 
         static func clampFileUploadConcurrency(_ value: Int) -> Int {
@@ -227,11 +245,16 @@ final class AppState: ObservableObject {
     private var currentJobObserver: AnyCancellable?
     private var ssoTokenMonitorObserver: AnyCancellable?
     private var backupTask: Task<Void, Never>?
+    private let backupNotifier: BackupNotifying
+    private var backupHealthTimer: Timer?
     private var activeJobInventoryBaseline: SourceInventorySummary?
 
     private static let settingsKey = "IceVault.settings"
     private static let historyKey = "IceVault.history"
     private static let launchAgentLabel = "com.icevault.backup"
+    private static let lastOverdueNotificationKey = "IceVault.lastOverdueNotificationAt"
+    static let scheduledBackupsEnabledAtKey = "IceVault.scheduledBackupsEnabledAt"
+    private static let backupHealthCheckInterval: TimeInterval = 60 * 60
 
     init(
         userDefaults: UserDefaults = .standard,
@@ -240,9 +263,11 @@ final class AppState: ObservableObject {
         keychainService: KeychainService = KeychainService(),
         launchAgent: LaunchAgent = LaunchAgent(),
         ssoTokenMonitor: SSOTokenMonitor? = nil,
-        ssoNotificationsEnabled: Bool = true
+        ssoNotificationsEnabled: Bool = true,
+        backupNotifier: BackupNotifying = UserNotificationBackupNotifier()
     ) {
         self.userDefaults = userDefaults
+        self.backupNotifier = backupNotifier
         self.backupEngine = backupEngine
         self.databaseService = databaseService ?? backupEngine.resolvedDatabaseService
         self.keychainService = keychainService
@@ -321,6 +346,9 @@ final class AppState: ObservableObject {
 
         switch latestBackupStatus {
         case .some(.completed):
+            if history.first?.hasWarnings == true {
+                return "Backed up with warnings"
+            }
             return "All backed up ✓"
         case .some(.failed):
             if hasPendingDeferredUploads {
@@ -546,6 +574,7 @@ final class AppState: ObservableObject {
         sanitized.maxConcurrentFileUploads = Settings.clampFileUploadConcurrency(sanitized.maxConcurrentFileUploads)
         sanitized.maxConcurrentMultipartPartUploads = Settings.clampMultipartPartConcurrency(sanitized.maxConcurrentMultipartPartUploads)
         sanitized.maxBufferedPendingPlans = Settings.clampBufferedPendingPlans(sanitized.maxBufferedPendingPlans)
+        sanitized.excludePatterns = ExclusionMatcher(patterns: sanitized.excludePatterns).patterns
         settings = sanitized
         configureSSOTokenMonitor()
         refreshCredentialState()
@@ -632,10 +661,15 @@ final class AppState: ObservableObject {
                 executablePath: executablePath,
                 interval: launchAgentInterval(for: settings)
             )
+            // Lets the overdue check fire even if no scheduled run ever manages to start.
+            if userDefaults.object(forKey: Self.scheduledBackupsEnabledAtKey) == nil {
+                userDefaults.set(Date(), forKey: Self.scheduledBackupsEnabledAtKey)
+            }
             return true
         }
 
         try launchAgent.uninstall(label: Self.launchAgentLabel)
+        userDefaults.removeObject(forKey: Self.scheduledBackupsEnabledAtKey)
         return false
     }
 
@@ -659,9 +693,12 @@ final class AppState: ObservableObject {
         try await client.verifyBucketAccess(bucket: bucket)
     }
 
-    func startBackup() {
+    /// Starts a backup in the background.
+    /// Returns `false` when no backup was started (one is already running, or authentication is required).
+    @discardableResult
+    func startBackup() -> Bool {
         guard currentJob == nil, backupTask == nil else {
-            return
+            return false
         }
 
         refreshSSOSessionStatus()
@@ -669,7 +706,7 @@ final class AppState: ObservableObject {
         authenticationPromptMessage = nil
         if let ssoPromptMessage = ssoReauthenticationPromptIfNeeded() {
             authenticationPromptMessage = ssoPromptMessage
-            return
+            return false
         }
 
         let sourceRoot = Self.trimmed(settings.sourcePath)
@@ -691,15 +728,108 @@ final class AppState: ObservableObject {
             }
             await executeBackup(job: job)
         }
+        return true
     }
 
     func cancelBackup() {
         backupTask?.cancel()
     }
 
-    func startManualBackup() async {
-        startBackup()
+    /// Runs a backup to completion and returns its history entry.
+    /// Returns `nil` when no backup ran, so callers never mistake an earlier run's result for this one.
+    @discardableResult
+    func startManualBackup() async -> BackupHistoryEntry? {
+        guard startBackup(), let jobID = currentJob?.id else {
+            return nil
+        }
         await backupTask?.value
+        return history.first(where: { $0.id == jobID })
+    }
+
+    /// Re-reads history from disk. Scheduled backups run in a separate process and write history there.
+    func reloadHistoryFromStorage() {
+        let storedHistory = Self.loadHistory(from: userDefaults, key: Self.historyKey)
+        guard storedHistory.map(\.id) != history.map(\.id) else {
+            return
+        }
+        history = storedHistory
+        refreshSourceInventorySummary()
+    }
+
+    /// Hourly check (menu bar app only): pick up results of scheduled runs and warn when backups are overdue.
+    func startBackupHealthMonitoring() {
+        guard backupHealthTimer == nil else {
+            return
+        }
+        let timer = Timer(timeInterval: Self.backupHealthCheckInterval, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                await self?.checkBackupHealth()
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        backupHealthTimer = timer
+        Task { @MainActor [weak self] in
+            await self?.checkBackupHealth()
+        }
+    }
+
+    /// Reloads history and posts at most one "backup overdue" notification per day.
+    func checkBackupHealth(now: Date = Date()) async {
+        reloadHistoryFromStorage()
+        guard currentJob == nil, let message = backupOverdueMessage(now: now) else {
+            return
+        }
+        if let lastNotified = userDefaults.object(forKey: Self.lastOverdueNotificationKey) as? Date,
+           now.timeIntervalSince(lastNotified) < 24 * 60 * 60 {
+            return
+        }
+        userDefaults.set(now, forKey: Self.lastOverdueNotificationKey)
+        await backupNotifier.notify(
+            identifier: "icevault.backup.overdue",
+            title: "IceVault: backups are overdue",
+            body: "\(message) Open IceVault to check what's wrong."
+        )
+    }
+
+    /// How long without a successful backup before IceVault warns, based on the schedule.
+    var backupOverdueThreshold: TimeInterval? {
+        guard settings.scheduledBackupsEnabled else {
+            return nil
+        }
+        let hour: TimeInterval = 60 * 60
+        let expectedInterval: TimeInterval
+        switch settings.scheduleInterval {
+        case .daily:
+            expectedInterval = 24 * hour
+        case .weekly:
+            expectedInterval = 7 * 24 * hour
+        case .customHours:
+            expectedInterval = TimeInterval(min(max(settings.customIntervalHours, 1), 168)) * hour
+        }
+        return max(expectedInterval * 2, 48 * hour)
+    }
+
+    /// Non-nil when scheduled backups are on and the last successful backup is too old (or never happened).
+    func backupOverdueMessage(now: Date = Date()) -> String? {
+        guard hasBackupTargetConfiguration, let threshold = backupOverdueThreshold else {
+            return nil
+        }
+        guard let lastSuccess = lastBackupDate else {
+            // With no attempts recorded (e.g. every scheduled run was stopped before starting),
+            // count from when scheduling was turned on.
+            let reference = history.last?.startedAt
+                ?? userDefaults.object(forKey: Self.scheduledBackupsEnabledAtKey) as? Date
+            guard let reference, now.timeIntervalSince(reference) > threshold else {
+                return nil
+            }
+            return "No backup has completed successfully yet."
+        }
+        let elapsed = now.timeIntervalSince(lastSuccess)
+        guard elapsed > threshold else {
+            return nil
+        }
+        let days = max(Int(elapsed / (24 * 60 * 60)), 1)
+        return "Last successful backup was \(days) day\(days == 1 ? "" : "s") ago."
     }
 
     private func bindCurrentJob() {
@@ -753,7 +883,11 @@ final class AppState: ObservableObject {
             }
         }
 
-        var updatedHistory = history
+        // Another IceVault process (the scheduled backup) may have added entries since launch.
+        var updatedHistory = Self.loadHistory(from: userDefaults, key: Self.historyKey)
+        if updatedHistory.isEmpty {
+            updatedHistory = history
+        }
         updatedHistory.insert(job.historyEntry(), at: 0)
         history = Array(updatedHistory.prefix(100))
         refreshSourceInventorySummary()

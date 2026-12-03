@@ -19,19 +19,36 @@ struct IceVaultApp: App {
             NSApplication.shared.setActivationPolicy(.prohibited)
 
             Task { @MainActor in
-                await runtimeAppState.startManualBackup()
+                let entry = await runtimeAppState.startManualBackup()
+                let outcome = HeadlessBackupOutcome.evaluate(
+                    entry: entry,
+                    authenticationPromptMessage: runtimeAppState.authenticationPromptMessage
+                )
 
-                let latestStatus = runtimeAppState.history.first?.status
-                let latestError = runtimeAppState.history.first?.error ?? "Unknown backup error."
-
-                if latestStatus == .completed {
+                switch outcome {
+                case .completed:
                     print("IceVault backup completed.")
-                    exit(0)
+                case .completedWithWarnings(let warnings):
+                    print("IceVault backup completed with warnings:")
+                    for warning in warnings {
+                        print("  - \(warning)")
+                    }
+                case .failed(let message):
+                    fputs("IceVault backup failed: \(message)\n", stderr)
                 }
 
-                fputs("IceVault backup failed: \(latestError)\n", stderr)
-                exit(1)
+                if let notification = outcome.notification {
+                    await UserNotificationBackupNotifier().notify(
+                        identifier: "icevault.backup.\(entry?.id.uuidString ?? UUID().uuidString)",
+                        title: notification.title,
+                        body: notification.body
+                    )
+                }
+
+                exit(outcome.exitCode)
             }
+        } else {
+            runtimeAppState.startBackupHealthMonitoring()
         }
     }
 
