@@ -536,15 +536,21 @@ final class DatabaseService: @unchecked Sendable {
                 return existing
             }
 
+            // Uploaded files, or a multipart upload in progress (resumed by key), mean the source already has
+            // objects at the top level of the bucket.
             let hasLegacyUploads = try Bool.fetchOne(
                 db,
                 sql: """
                 SELECT EXISTS(
                     SELECT 1 FROM \(FileRecord.databaseTableName)
                     WHERE sourcePath = ? AND (uploadedAt IS NOT NULL OR glacierKey != '')
+                ) OR EXISTS(
+                    SELECT 1 FROM \(MultipartUploadRecord.databaseTableName) AS upload
+                    JOIN \(FileRecord.databaseTableName) AS file ON file.id = upload.fileRecordId
+                    WHERE file.sourcePath = ?
                 )
                 """,
-                arguments: [sourceRoot]
+                arguments: [sourceRoot, sourceRoot]
             ) ?? false
 
             let prefix: String
@@ -568,6 +574,17 @@ final class DatabaseService: @unchecked Sendable {
                 arguments: [sourceRoot, prefix, Date()]
             )
             return prefix
+        }
+    }
+
+    /// The non-empty prefixes of every source except `sourceRoot`.
+    func otherSourceKeyPrefixes(excluding sourceRoot: String) throws -> [String] {
+        try dbQueue.read { db in
+            try String.fetchAll(
+                db,
+                sql: "SELECT keyPrefix FROM \(Self.sourceKeyPrefixTableName) WHERE sourcePath != ? AND keyPrefix != ''",
+                arguments: [sourceRoot]
+            )
         }
     }
 

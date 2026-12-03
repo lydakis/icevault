@@ -67,6 +67,11 @@ enum SourceKeyPrefix {
         return trimmed.isEmpty ? fallback : trimmed
     }
 
+    /// True if `key` is `prefix` itself or inside the `prefix/` folder.
+    static func key(_ key: String, isInside prefix: String) -> Bool {
+        !prefix.isEmpty && (key == prefix || key.hasPrefix(prefix + "/"))
+    }
+
     /// The S3 key for a file, given its source's prefix and its path relative to the source folder.
     static func objectKey(prefix: String, relativePath: String) -> String {
         let normalizedPath = relativePath
@@ -74,5 +79,39 @@ enum SourceKeyPrefix {
             .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         let normalizedPrefix = prefix.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         return normalizedPrefix.isEmpty ? normalizedPath : "\(normalizedPrefix)/\(normalizedPath)"
+    }
+}
+
+/// Files of a top-level (pre-prefix) source whose key would land inside another source's bucket folder. They are
+/// left pending instead of overwriting the other source's objects, and the backup reports them.
+final class KeyConflictCollector: @unchecked Sendable {
+    static let maximumRecordedPaths = 20
+
+    private let lock = NSLock()
+    private var recordedPaths: [String] = []
+    private var totalCount = 0
+
+    var count: Int {
+        lock.withLock { totalCount }
+    }
+
+    func record(relativePath: String) {
+        lock.withLock {
+            totalCount += 1
+            if recordedPaths.count < Self.maximumRecordedPaths {
+                recordedPaths.append(relativePath)
+            }
+        }
+    }
+
+    /// One-line summary for backup history, or `nil` when there were no conflicts.
+    func summary() -> String? {
+        let (count, samples) = lock.withLock { (totalCount, recordedPaths) }
+        guard count > 0 else {
+            return nil
+        }
+        let noun = count == 1 ? "file was" : "files were"
+        let examples = samples.prefix(3).joined(separator: ", ")
+        return "\(count.formatted(.number.grouping(.automatic))) \(noun) not backed up because \(count == 1 ? "its" : "their") path in the bucket belongs to another backed-up folder (for example: \(examples)). Rename the folder containing \(count == 1 ? "it" : "them") to back \(count == 1 ? "it" : "them") up."
     }
 }

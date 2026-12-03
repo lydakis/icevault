@@ -128,6 +128,37 @@ final class SourceKeyPrefixTests: XCTestCase {
         XCTAssertEqual(prefix, "Mac/Documents-2")
     }
 
+    func testSourceWithMultipartUploadInProgressKeepsBucketRootLayout() throws {
+        let database = try makeDatabaseService()
+        var pending = FileRecord(
+            sourcePath: "/Users/sam",
+            relativePath: "big.mov",
+            fileSize: 100,
+            modifiedAt: Date(timeIntervalSince1970: 1_700_000_000),
+            sha256: "abc",
+            glacierKey: "",
+            uploadedAt: nil,
+            storageClass: FileRecord.deepArchiveStorageClass
+        )
+        try database.insertFile(&pending)
+        var upload = MultipartUploadRecord(
+            fileRecordId: try XCTUnwrap(pending.id),
+            bucket: "bucket",
+            key: "big.mov",
+            uploadId: "upload-1",
+            totalParts: 4
+        )
+        try database.insertMultipartUpload(&upload)
+
+        let prefix = try database.assignSourceKeyPrefix(
+            for: "/Users/sam",
+            layout: .perSourceFolder,
+            computerName: "Mac"
+        )
+
+        XCTAssertEqual(prefix, "", "Resuming the upload needs the key it was started with")
+    }
+
     func testBucketRootLayoutAssignsEmptyPrefix() throws {
         let database = try makeDatabaseService()
 
@@ -208,9 +239,53 @@ final class SourceKeyPrefixTests: XCTestCase {
         XCTAssertEqual(try database.sourceKeyPrefix(for: sourceRoot.path), "")
     }
 
+    func testTopLevelSourceDoesNotUploadIntoAnotherSourcesFolder() async throws {
+        let sourceRoot = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: sourceRoot) }
+        try Data("keep".utf8).write(to: sourceRoot.appendingPathComponent("keep.txt"))
+        let conflicting = sourceRoot.appendingPathComponent("Test-Mac/Docs/notes.txt")
+        try FileManager.default.createDirectory(at: conflicting.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("notes".utf8).write(to: conflicting)
+
+        let database = try makeDatabaseService()
+        // This source was backed up at the top level by an older IceVault...
+        var legacy = FileRecord(
+            sourcePath: sourceRoot.path,
+            relativePath: "gone.txt",
+            fileSize: 1,
+            modifiedAt: Date(timeIntervalSince1970: 1_700_000_000),
+            sha256: "abc",
+            glacierKey: "gone.txt",
+            uploadedAt: Date(),
+            storageClass: FileRecord.deepArchiveStorageClass
+        )
+        try database.insertFile(&legacy)
+        XCTAssertEqual(
+            try database.assignSourceKeyPrefix(for: sourceRoot.path, layout: .perSourceFolder, computerName: "Test Mac"),
+            ""
+        )
+        // ...and another folder now owns Test-Mac/Docs.
+        XCTAssertEqual(
+            try database.assignSourceKeyPrefix(for: "/Volumes/External/Docs", layout: .perSourceFolder, computerName: "Test Mac"),
+            "Test-Mac/Docs"
+        )
+
+        let mockS3 = MockBackupEngineS3Client()
+        let job = try await runBackup(sourceRoot: sourceRoot, database: database, s3: mockS3)
+
+        XCTAssertEqual(mockS3.putObjectInputs.compactMap(\.key), ["keep.txt"])
+        let warnings = await MainActor.run { job.warnings }
+        XCTAssertTrue(
+            warnings.contains { $0.contains("Test-Mac/Docs/notes.txt") && $0.contains("another backed-up folder") },
+            "\(warnings)"
+        )
+        XCTAssertEqual(try database.pendingFiles(for: sourceRoot.path).map(\.relativePath), ["Test-Mac/Docs/notes.txt"])
+    }
+
     // MARK: - Helpers
 
-    private func runBackup(sourceRoot: URL, database: DatabaseService, s3: MockBackupEngineS3Client) async throws {
+    @discardableResult
+    private func runBackup(sourceRoot: URL, database: DatabaseService, s3: MockBackupEngineS3Client) async throws -> BackupJob {
         let backupEngine = BackupEngine(
             computerName: { "Test Mac" },
             scanner: FileScanner(),
@@ -236,6 +311,7 @@ final class SourceKeyPrefixTests: XCTestCase {
         await MainActor.run {
             XCTAssertEqual(job.status, .completed)
         }
+        return job
     }
 
     private func makeTempDirectory() throws -> URL {

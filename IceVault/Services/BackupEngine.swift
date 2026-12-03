@@ -591,6 +591,7 @@ final class BackupEngine: @unchecked Sendable {
             let uploadLoopFailureSignal = UploadLoopFailureSignal()
             let deferredUploadFailureTracker = DeferredUploadFailureTracker()
             let scanIssues = ScanIssueCollector()
+            let keyConflicts = KeyConflictCollector()
             let remoteAuditTracker = RemoteAuditTracker()
 
             let uploadLoopTask = Task {
@@ -654,7 +655,8 @@ final class BackupEngine: @unchecked Sendable {
                                     sourceRoot: sourceRoot,
                                     scanToken: scanToken,
                                     sourceRootURL: sourceRootURL,
-                                    database: database
+                                    database: database,
+                                    keyConflicts: keyConflicts
                                 )
                                 scannedBatch.removeAll(keepingCapacity: true)
                                 didFlushInitialBatch = true
@@ -690,7 +692,8 @@ final class BackupEngine: @unchecked Sendable {
                                 sourceRoot: sourceRoot,
                                 scanToken: scanToken,
                                 sourceRootURL: sourceRootURL,
-                                database: database
+                                database: database,
+                                keyConflicts: keyConflicts
                             )
                             try await enqueuePendingPlans(
                                 pendingPlans,
@@ -701,6 +704,11 @@ final class BackupEngine: @unchecked Sendable {
                         }
 
                         try database.finishScan(for: sourceRoot, scanToken: scanToken)
+                        if let keyConflictSummary = keyConflicts.summary() {
+                            await MainActor.run {
+                                job.addWarning(keyConflictSummary)
+                            }
+                        }
                         try await validateUploadedFilesOnRemote(
                             sourceRoot: sourceRoot,
                             bucket: bucket,
@@ -795,7 +803,8 @@ final class BackupEngine: @unchecked Sendable {
         sourceRoot: String,
         scanToken: String,
         sourceRootURL: URL,
-        database: DatabaseService
+        database: DatabaseService,
+        keyConflicts: KeyConflictCollector
     ) throws -> [PendingUploadPlan] {
         let pendingFiles = try database.syncScannedFilesBatch(
             scannedBatch,
@@ -805,7 +814,8 @@ final class BackupEngine: @unchecked Sendable {
         return try makeUploadPlans(
             pendingFiles: pendingFiles,
             sourceRootURL: sourceRootURL,
-            database: database
+            database: database,
+            keyConflicts: keyConflicts
         )
     }
 
@@ -1148,7 +1158,8 @@ final class BackupEngine: @unchecked Sendable {
     private func makeUploadPlans(
         pendingFiles: [FileRecord],
         sourceRootURL: URL,
-        database: DatabaseService
+        database: DatabaseService,
+        keyConflicts: KeyConflictCollector? = nil
     ) throws -> [PendingUploadPlan] {
         let orderedPendingFiles = pendingFiles.sorted { lhs, rhs in
             lhs.relativePath < rhs.relativePath
@@ -1157,6 +1168,7 @@ final class BackupEngine: @unchecked Sendable {
         var plans: [PendingUploadPlan] = []
         plans.reserveCapacity(orderedPendingFiles.count)
         var keyPrefixCache: [String: String] = [:]
+        var otherPrefixesCache: [String: [String]] = [:]
 
         for record in orderedPendingFiles {
             try Task.checkCancellation()
@@ -1173,6 +1185,21 @@ final class BackupEngine: @unchecked Sendable {
                 continue
             }
             let objectKey = try Self.objectKey(for: record, database: database, prefixCache: &keyPrefixCache)
+            // A top-level source could gain a path that is another source's bucket folder. Leave such files
+            // pending rather than overwrite the other source's objects.
+            if keyPrefixCache[record.sourcePath]?.isEmpty == true {
+                let otherPrefixes: [String]
+                if let cached = otherPrefixesCache[record.sourcePath] {
+                    otherPrefixes = cached
+                } else {
+                    otherPrefixes = try database.otherSourceKeyPrefixes(excluding: record.sourcePath)
+                    otherPrefixesCache[record.sourcePath] = otherPrefixes
+                }
+                if otherPrefixes.contains(where: { SourceKeyPrefix.key(objectKey, isInside: $0) }) {
+                    keyConflicts?.record(relativePath: record.relativePath)
+                    continue
+                }
+            }
             plans.append(
                 PendingUploadPlan(
                     recordID: recordID,
