@@ -1344,6 +1344,31 @@ extension AppStateTests {
         XCTAssertNil(appState.backupOverdueMessage(now: now), "Weekly schedule allows two weeks")
     }
 
+    func testBackupOverdueWithEmptyHistoryCountsFromWhenSchedulingWasEnabled() throws {
+        let (userDefaults, suiteName) = makeUserDefaults()
+        defer { clearUserDefaults(userDefaults, suiteName: suiteName) }
+
+        let appState = makeAppState(userDefaults: userDefaults)
+        let now = Date()
+        appState.updateSettings(
+            AppState.Settings(
+                awsRegion: "us-east-1",
+                bucket: "bucket",
+                sourcePath: "/tmp/source",
+                scheduledBackupsEnabled: true,
+                scheduleInterval: .daily
+            )
+        )
+        appState.history = []
+        XCTAssertNil(appState.backupOverdueMessage(now: now), "No reference date yet")
+
+        userDefaults.set(now.addingTimeInterval(-3 * 86_400), forKey: AppState.scheduledBackupsEnabledAtKey)
+        XCTAssertEqual(appState.backupOverdueMessage(now: now), "No backup has completed successfully yet.")
+
+        userDefaults.set(now.addingTimeInterval(-3600), forKey: AppState.scheduledBackupsEnabledAtKey)
+        XCTAssertNil(appState.backupOverdueMessage(now: now), "Within the grace period after enabling")
+    }
+
     func testCheckBackupHealthReloadsHistoryAndNotifiesOncePerDay() async throws {
         let (userDefaults, suiteName) = makeUserDefaults()
         defer { clearUserDefaults(userDefaults, suiteName: suiteName) }

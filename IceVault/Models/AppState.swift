@@ -253,6 +253,7 @@ final class AppState: ObservableObject {
     private static let historyKey = "IceVault.history"
     private static let launchAgentLabel = "com.icevault.backup"
     private static let lastOverdueNotificationKey = "IceVault.lastOverdueNotificationAt"
+    static let scheduledBackupsEnabledAtKey = "IceVault.scheduledBackupsEnabledAt"
     private static let backupHealthCheckInterval: TimeInterval = 60 * 60
 
     init(
@@ -660,10 +661,15 @@ final class AppState: ObservableObject {
                 executablePath: executablePath,
                 interval: launchAgentInterval(for: settings)
             )
+            // Lets the overdue check fire even if no scheduled run ever manages to start.
+            if userDefaults.object(forKey: Self.scheduledBackupsEnabledAtKey) == nil {
+                userDefaults.set(Date(), forKey: Self.scheduledBackupsEnabledAtKey)
+            }
             return true
         }
 
         try launchAgent.uninstall(label: Self.launchAgentLabel)
+        userDefaults.removeObject(forKey: Self.scheduledBackupsEnabledAtKey)
         return false
     }
 
@@ -809,7 +815,11 @@ final class AppState: ObservableObject {
             return nil
         }
         guard let lastSuccess = lastBackupDate else {
-            guard let oldestAttempt = history.last?.startedAt, now.timeIntervalSince(oldestAttempt) > threshold else {
+            // With no attempts recorded (e.g. every scheduled run was stopped before starting),
+            // count from when scheduling was turned on.
+            let reference = history.last?.startedAt
+                ?? userDefaults.object(forKey: Self.scheduledBackupsEnabledAtKey) as? Date
+            guard let reference, now.timeIntervalSince(reference) > threshold else {
                 return nil
             }
             return "No backup has completed successfully yet."
