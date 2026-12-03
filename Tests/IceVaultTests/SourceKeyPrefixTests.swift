@@ -383,7 +383,9 @@ final class SourceKeyPrefixTests: XCTestCase {
         let attributes = try FileManager.default.attributesOfItem(atPath: fileURL.path)
 
         let database = try makeDatabaseService()
-        // Uploaded at the top level of another bucket by an older IceVault...
+        // In this bucket another folder owns Test-Mac/Docs...
+        _ = try database.assignSourceKeyPrefix(for: "/Volumes/External/Docs", bucket: "bucket", layout: .perSourceFolder, computerName: "Test Mac")
+        // ...while an older IceVault uploaded this file at the top level of another bucket.
         var legacy = FileRecord(
             sourcePath: sourceRoot.path,
             relativePath: "Test-Mac/Docs/report.pdf",
@@ -396,8 +398,6 @@ final class SourceKeyPrefixTests: XCTestCase {
         )
         try database.insertFile(&legacy)
         _ = try database.assignSourceKeyPrefix(for: sourceRoot.path, bucket: "old-bucket", layout: .perSourceFolder, computerName: "Test Mac")
-        // ...while in this bucket another folder owns Test-Mac/Docs.
-        _ = try database.assignSourceKeyPrefix(for: "/Volumes/External/Docs", bucket: "bucket", layout: .perSourceFolder, computerName: "Test Mac")
 
         let mockS3 = MockBackupEngineS3Client()
         let job = try await runBackup(sourceRoot: sourceRoot, database: database, s3: mockS3)
@@ -417,6 +417,8 @@ final class SourceKeyPrefixTests: XCTestCase {
         let attributes = try FileManager.default.attributesOfItem(atPath: fileURL.path)
 
         let database = try makeDatabaseService()
+        // Another folder owns Test-Mac/Docs in this bucket.
+        _ = try database.assignSourceKeyPrefix(for: "/Volumes/External/Docs", bucket: "bucket", layout: .perSourceFolder, computerName: "Test Mac")
         // A top-level file the audit marked pending, which keeps its earlier key.
         var pending = FileRecord(
             sourcePath: sourceRoot.path,
@@ -429,7 +431,6 @@ final class SourceKeyPrefixTests: XCTestCase {
             storageClass: FileRecord.deepArchiveStorageClass
         )
         try database.insertFile(&pending)
-        _ = try database.assignSourceKeyPrefix(for: "/Volumes/External/Docs", bucket: "bucket", layout: .perSourceFolder, computerName: "Test Mac")
 
         let mockS3 = MockBackupEngineS3Client()
         let job = try await runBackup(sourceRoot: sourceRoot, database: database, s3: mockS3)
