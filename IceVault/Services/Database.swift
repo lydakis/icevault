@@ -524,6 +524,7 @@ final class DatabaseService: @unchecked Sendable {
     /// added to the folder name if that would overlap a prefix or uploaded key that is already in use.
     func assignSourceKeyPrefix(
         for sourceRoot: String,
+        bucket: String,
         layout: SourceKeyPrefix.NewSourceLayout,
         computerName: String
     ) throws -> String {
@@ -533,6 +534,11 @@ final class DatabaseService: @unchecked Sendable {
                 sql: "SELECT keyPrefix FROM \(Self.sourceKeyPrefixTableName) WHERE sourcePath = ?",
                 arguments: [sourceRoot]
             ) {
+                // Track the bucket the source last backed up to, so conflict checks only consider that bucket.
+                try db.execute(
+                    sql: "UPDATE \(Self.sourceKeyPrefixTableName) SET bucket = ? WHERE sourcePath = ?",
+                    arguments: [bucket, sourceRoot]
+                )
                 return existing
             }
 
@@ -568,22 +574,25 @@ final class DatabaseService: @unchecked Sendable {
 
             try db.execute(
                 sql: """
-                INSERT INTO \(Self.sourceKeyPrefixTableName) (sourcePath, keyPrefix, assignedAt)
-                VALUES (?, ?, ?)
+                INSERT INTO \(Self.sourceKeyPrefixTableName) (sourcePath, keyPrefix, bucket, assignedAt)
+                VALUES (?, ?, ?, ?)
                 """,
-                arguments: [sourceRoot, prefix, Date()]
+                arguments: [sourceRoot, prefix, bucket, Date()]
             )
             return prefix
         }
     }
 
-    /// The non-empty prefixes of every source except `sourceRoot`.
-    func otherSourceKeyPrefixes(excluding sourceRoot: String) throws -> [String] {
+    /// The non-empty prefixes of every source except `sourceRoot` that last backed up to `bucket`.
+    func otherSourceKeyPrefixes(excluding sourceRoot: String, bucket: String) throws -> [String] {
         try dbQueue.read { db in
             try String.fetchAll(
                 db,
-                sql: "SELECT keyPrefix FROM \(Self.sourceKeyPrefixTableName) WHERE sourcePath != ? AND keyPrefix != ''",
-                arguments: [sourceRoot]
+                sql: """
+                SELECT keyPrefix FROM \(Self.sourceKeyPrefixTableName)
+                WHERE sourcePath != ? AND keyPrefix != '' AND bucket = ?
+                """,
+                arguments: [sourceRoot, bucket]
             )
         }
     }
@@ -736,6 +745,7 @@ final class DatabaseService: @unchecked Sendable {
             try db.create(table: DatabaseService.sourceKeyPrefixTableName) { table in
                 table.primaryKey("sourcePath", .text)
                 table.column("keyPrefix", .text).notNull()
+                table.column("bucket", .text).notNull().defaults(to: "")
                 table.column("assignedAt", .datetime).notNull()
             }
         }

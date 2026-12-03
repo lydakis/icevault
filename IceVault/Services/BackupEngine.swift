@@ -516,6 +516,7 @@ final class BackupEngine: @unchecked Sendable {
             // Chosen once per source folder and stored, so every later run uses the same bucket folder.
             _ = try database.assignSourceKeyPrefix(
                 for: sourceRoot,
+                bucket: bucket,
                 layout: newSourceLayout,
                 computerName: computerName()
             )
@@ -655,6 +656,7 @@ final class BackupEngine: @unchecked Sendable {
                                     sourceRoot: sourceRoot,
                                     scanToken: scanToken,
                                     sourceRootURL: sourceRootURL,
+                                    bucket: bucket,
                                     database: database,
                                     keyConflicts: keyConflicts
                                 )
@@ -692,6 +694,7 @@ final class BackupEngine: @unchecked Sendable {
                                 sourceRoot: sourceRoot,
                                 scanToken: scanToken,
                                 sourceRootURL: sourceRootURL,
+                                bucket: bucket,
                                 database: database,
                                 keyConflicts: keyConflicts
                             )
@@ -803,6 +806,7 @@ final class BackupEngine: @unchecked Sendable {
         sourceRoot: String,
         scanToken: String,
         sourceRootURL: URL,
+        bucket: String,
         database: DatabaseService,
         keyConflicts: KeyConflictCollector
     ) throws -> [PendingUploadPlan] {
@@ -814,6 +818,7 @@ final class BackupEngine: @unchecked Sendable {
         return try makeUploadPlans(
             pendingFiles: pendingFiles,
             sourceRootURL: sourceRootURL,
+            bucket: bucket,
             database: database,
             keyConflicts: keyConflicts
         )
@@ -935,6 +940,7 @@ final class BackupEngine: @unchecked Sendable {
             let retryPlans = try makeUploadPlans(
                 pendingFiles: pendingFiles,
                 sourceRootURL: sourceRootURL,
+                bucket: bucket,
                 database: database
             )
 
@@ -1158,6 +1164,7 @@ final class BackupEngine: @unchecked Sendable {
     private func makeUploadPlans(
         pendingFiles: [FileRecord],
         sourceRootURL: URL,
+        bucket: String,
         database: DatabaseService,
         keyConflicts: KeyConflictCollector? = nil
     ) throws -> [PendingUploadPlan] {
@@ -1192,7 +1199,7 @@ final class BackupEngine: @unchecked Sendable {
                 if let cached = otherPrefixesCache[record.sourcePath] {
                     otherPrefixes = cached
                 } else {
-                    otherPrefixes = try database.otherSourceKeyPrefixes(excluding: record.sourcePath)
+                    otherPrefixes = try database.otherSourceKeyPrefixes(excluding: record.sourcePath, bucket: bucket)
                     otherPrefixesCache[record.sourcePath] = otherPrefixes
                 }
                 if otherPrefixes.contains(where: { SourceKeyPrefix.key(objectKey, isInside: $0) }) {

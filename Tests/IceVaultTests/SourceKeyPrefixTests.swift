@@ -42,6 +42,7 @@ final class SourceKeyPrefixTests: XCTestCase {
 
         let first = try database.assignSourceKeyPrefix(
             for: "/Users/sam/Documents",
+            bucket: "bucket",
             layout: .perSourceFolder,
             computerName: "Sam's Mac"
         )
@@ -50,6 +51,7 @@ final class SourceKeyPrefixTests: XCTestCase {
         // A renamed Mac keeps the prefix it already had.
         let second = try database.assignSourceKeyPrefix(
             for: "/Users/sam/Documents",
+            bucket: "bucket",
             layout: .perSourceFolder,
             computerName: "Renamed Mac"
         )
@@ -62,16 +64,19 @@ final class SourceKeyPrefixTests: XCTestCase {
 
         let internal = try database.assignSourceKeyPrefix(
             for: "/Users/sam/Photos",
+            bucket: "bucket",
             layout: .perSourceFolder,
             computerName: "Mac"
         )
         let external = try database.assignSourceKeyPrefix(
             for: "/Volumes/Backup/Photos",
+            bucket: "bucket",
             layout: .perSourceFolder,
             computerName: "Mac"
         )
         let third = try database.assignSourceKeyPrefix(
             for: "/Volumes/Other/Photos",
+            bucket: "bucket",
             layout: .perSourceFolder,
             computerName: "Mac"
         )
@@ -97,6 +102,7 @@ final class SourceKeyPrefixTests: XCTestCase {
 
         let prefix = try database.assignSourceKeyPrefix(
             for: "/Users/sam",
+            bucket: "bucket",
             layout: .perSourceFolder,
             computerName: "Mac"
         )
@@ -121,6 +127,7 @@ final class SourceKeyPrefixTests: XCTestCase {
 
         let prefix = try database.assignSourceKeyPrefix(
             for: "/Volumes/External/Documents",
+            bucket: "bucket",
             layout: .perSourceFolder,
             computerName: "Mac"
         )
@@ -152,6 +159,7 @@ final class SourceKeyPrefixTests: XCTestCase {
 
         let prefix = try database.assignSourceKeyPrefix(
             for: "/Users/sam",
+            bucket: "bucket",
             layout: .perSourceFolder,
             computerName: "Mac"
         )
@@ -159,11 +167,29 @@ final class SourceKeyPrefixTests: XCTestCase {
         XCTAssertEqual(prefix, "", "Resuming the upload needs the key it was started with")
     }
 
+    func testOtherSourcePrefixesOnlyIncludeTheSameBucket() throws {
+        let database = try makeDatabaseService()
+        _ = try database.assignSourceKeyPrefix(for: "/a/Docs", bucket: "bucket-a", layout: .perSourceFolder, computerName: "Mac")
+        _ = try database.assignSourceKeyPrefix(for: "/b/Photos", bucket: "bucket-b", layout: .perSourceFolder, computerName: "Mac")
+
+        XCTAssertEqual(try database.otherSourceKeyPrefixes(excluding: "/legacy", bucket: "bucket-a"), ["Mac/Docs"])
+        XCTAssertEqual(try database.otherSourceKeyPrefixes(excluding: "/legacy", bucket: "bucket-b"), ["Mac/Photos"])
+
+        // A source that moves to another bucket is tracked there from its next backup.
+        _ = try database.assignSourceKeyPrefix(for: "/a/Docs", bucket: "bucket-b", layout: .perSourceFolder, computerName: "Mac")
+        XCTAssertEqual(try database.otherSourceKeyPrefixes(excluding: "/legacy", bucket: "bucket-a"), [])
+        XCTAssertEqual(
+            Set(try database.otherSourceKeyPrefixes(excluding: "/legacy", bucket: "bucket-b")),
+            ["Mac/Docs", "Mac/Photos"]
+        )
+    }
+
     func testBucketRootLayoutAssignsEmptyPrefix() throws {
         let database = try makeDatabaseService()
 
         let prefix = try database.assignSourceKeyPrefix(
             for: "/Users/sam/Documents",
+            bucket: "bucket",
             layout: .bucketRoot,
             computerName: "Mac"
         )
@@ -261,12 +287,12 @@ final class SourceKeyPrefixTests: XCTestCase {
         )
         try database.insertFile(&legacy)
         XCTAssertEqual(
-            try database.assignSourceKeyPrefix(for: sourceRoot.path, layout: .perSourceFolder, computerName: "Test Mac"),
+            try database.assignSourceKeyPrefix(for: sourceRoot.path, bucket: "bucket", layout: .perSourceFolder, computerName: "Test Mac"),
             ""
         )
         // ...and another folder now owns Test-Mac/Docs.
         XCTAssertEqual(
-            try database.assignSourceKeyPrefix(for: "/Volumes/External/Docs", layout: .perSourceFolder, computerName: "Test Mac"),
+            try database.assignSourceKeyPrefix(for: "/Volumes/External/Docs", bucket: "bucket", layout: .perSourceFolder, computerName: "Test Mac"),
             "Test-Mac/Docs"
         )
 
