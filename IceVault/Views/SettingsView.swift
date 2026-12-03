@@ -146,6 +146,14 @@ struct SettingsView: View {
                         }
                     }
 
+                    if !draft.sourcePath.isEmpty {
+                        Text(bucketFolderDescription(for: draft.sourcePath))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .textSelection(.enabled)
+                    }
+
                     Toggle("Include hidden files and folders (dotfiles)", isOn: $draft.includeHiddenFiles)
                     Text(draft.includeHiddenFiles
                         ? "Hidden dotfiles are included in backup scans."
@@ -664,6 +672,17 @@ struct SettingsView: View {
             ssoProfileName: draft.ssoProfileName,
             preferredRegion: preferredRegion
         )
+    }
+
+    private func bucketFolderDescription(for sourcePath: String) -> String {
+        switch appState.bucketFolder(forSource: sourcePath) {
+        case .none:
+            return "Backed up into its own folder in the bucket, named after this Mac and the folder (for example \(SourceKeyPrefix.candidate(sourceRoot: sourcePath, computerName: SourceKeyPrefix.currentComputerName(), attempt: 1))/). The folder is fixed on the first backup."
+        case .some(let prefix) where prefix.isEmpty:
+            return "Stored at the top level of the bucket, as backed up by earlier IceVault versions."
+        case .some(let prefix):
+            return "Stored in the bucket under \(prefix)/. Use this folder when restoring."
+        }
     }
 
     private func chooseSourceFolder() {

@@ -10,6 +10,8 @@ enum BackupEngineError: LocalizedError {
     case sourceUnreadable(path: String, reason: String)
     case bucketVersioningNotEnabled(bucket: String, state: BucketVersioningState)
     case anotherBackupRunning
+    case missingSourceKeyPrefix(String)
+    case bucketFolderTaken(prefix: String, bucket: String)
 
     var errorDescription: String? {
         switch self {
@@ -27,6 +29,10 @@ enum BackupEngineError: LocalizedError {
             return "Backup finished scanning, but \(normalizedPendingCount) file(s) remain pending after upload failures. First error: \(firstErrorDescription)"
         case .anotherBackupRunning:
             return "Another IceVault backup is already running, so this one was skipped."
+        case .bucketFolderTaken(let prefix, let bucket):
+            return "Bucket \(bucket) already has files under \(prefix)/, probably from another Mac's backup, so backing up there would overwrite them. Choose another bucket, or rename this Mac in System Settings > General > Sharing and back up a new source folder."
+        case .missingSourceKeyPrefix(let sourceRoot):
+            return "IceVault has no bucket folder recorded for \(sourceRoot). Run the backup again."
         case .sourceUnreadable(let path, let reason):
             return "IceVault can't read the source folder \(path) (\(reason)). Give IceVault Full Disk Access in System Settings > Privacy & Security, then run the backup again."
         case .bucketVersioningNotEnabled(let bucket, let state):
@@ -455,8 +461,16 @@ final class BackupEngine: @unchecked Sendable {
     private let fileManager: FileManager
     private let databaseState: DatabaseState
     private let glacierClientFactory: GlacierClientFactory
+    private let newSourceLayout: SourceKeyPrefix.NewSourceLayout
+    private let computerName: @Sendable () -> String
 
+    /// - Parameters:
+    ///   - newSourceLayout: Where to put a source folder that has no bucket prefix yet. Folders backed up before
+    ///     prefixes existed always keep the top-level layout; see `SourceKeyPrefix`.
+    ///   - computerName: The Mac's name, used in new sources' bucket prefixes.
     init(
+        newSourceLayout: SourceKeyPrefix.NewSourceLayout = .perSourceFolder,
+        computerName: @escaping @Sendable () -> String = { SourceKeyPrefix.currentComputerName() },
         scanner: FileScanner = FileScanner(),
         fileManager: FileManager = .default,
         database: DatabaseService? = nil,
@@ -483,6 +497,8 @@ final class BackupEngine: @unchecked Sendable {
             }
         }
         self.glacierClientFactory = glacierClientFactory
+        self.newSourceLayout = newSourceLayout
+        self.computerName = computerName
     }
 
     var resolvedDatabaseService: DatabaseService? {
@@ -509,6 +525,13 @@ final class BackupEngine: @unchecked Sendable {
                 settings.awsSessionToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : settings.awsSessionToken,
                 settings.awsRegion,
                 database
+            )
+            // Before aborting stale uploads: a multipart upload in progress keeps a source in the top-level layout.
+            try await assignSourceKeyPrefix(
+                sourceRoot: sourceRoot,
+                bucket: bucket,
+                database: database,
+                glacierClient: glacierClient
             )
             await glacierClient.abortStaleMultipartUploads(olderThan: Self.staleMultipartUploadThreshold)
             let versioningWarning = try await checkBucketVersioning(
@@ -575,6 +598,7 @@ final class BackupEngine: @unchecked Sendable {
             let uploadLoopFailureSignal = UploadLoopFailureSignal()
             let deferredUploadFailureTracker = DeferredUploadFailureTracker()
             let scanIssues = ScanIssueCollector()
+            let keyConflicts = KeyConflictCollector()
             let remoteAuditTracker = RemoteAuditTracker()
 
             let uploadLoopTask = Task {
@@ -638,7 +662,9 @@ final class BackupEngine: @unchecked Sendable {
                                     sourceRoot: sourceRoot,
                                     scanToken: scanToken,
                                     sourceRootURL: sourceRootURL,
-                                    database: database
+                                    bucket: bucket,
+                                    database: database,
+                                    keyConflicts: keyConflicts
                                 )
                                 scannedBatch.removeAll(keepingCapacity: true)
                                 didFlushInitialBatch = true
@@ -674,7 +700,9 @@ final class BackupEngine: @unchecked Sendable {
                                 sourceRoot: sourceRoot,
                                 scanToken: scanToken,
                                 sourceRootURL: sourceRootURL,
-                                database: database
+                                bucket: bucket,
+                                database: database,
+                                keyConflicts: keyConflicts
                             )
                             try await enqueuePendingPlans(
                                 pendingPlans,
@@ -693,6 +721,7 @@ final class BackupEngine: @unchecked Sendable {
                             database: database,
                             glacierClient: glacierClient,
                             auditTracker: remoteAuditTracker,
+                            keyConflicts: keyConflicts,
                             onPendingPlansBatch: { pendingPlans in
                                 try await self.enqueuePendingPlans(
                                     pendingPlans,
@@ -705,6 +734,11 @@ final class BackupEngine: @unchecked Sendable {
                         if let auditWarning = await remoteAuditTracker.warning() {
                             await MainActor.run {
                                 job.addWarning(auditWarning)
+                            }
+                        }
+                        if let keyConflictSummary = keyConflicts.summary() {
+                            await MainActor.run {
+                                job.addWarning(keyConflictSummary)
                             }
                         }
                         try Task.checkCancellation()
@@ -761,6 +795,49 @@ final class BackupEngine: @unchecked Sendable {
         }
     }
 
+    /// Chooses the source's bucket folder on its first backup and stores it, so every later run uses the same
+    /// one. A candidate that already has objects in the bucket (from another Mac sharing it, or an older
+    /// top-level backup) is skipped for the next `-2`, `-3`, ... name.
+    private func assignSourceKeyPrefix(
+        sourceRoot: String,
+        bucket: String,
+        database: DatabaseService,
+        glacierClient: GlacierClient
+    ) async throws {
+        let name = computerName()
+        var rejected: Set<String> = []
+        if let existing = try database.sourceKeyPrefix(for: sourceRoot) {
+            // The folder was chosen for another bucket. Before using it in a new bucket, make sure nothing else
+            // (another Mac, for example) already stores files there.
+            if !existing.isEmpty,
+               try !database.hasSourceUsedBucket(sourceRoot, bucket: bucket),
+               try await glacierClient.hasObjects(underPrefix: existing, bucket: bucket) {
+                throw BackupEngineError.bucketFolderTaken(prefix: existing, bucket: bucket)
+            }
+        } else {
+            while true {
+                let candidate = try database.proposeSourceKeyPrefix(
+                    for: sourceRoot,
+                    layout: newSourceLayout,
+                    computerName: name,
+                    rejecting: rejected
+                )
+                guard !candidate.isEmpty,
+                      try await glacierClient.hasObjects(underPrefix: candidate, bucket: bucket) else {
+                    break
+                }
+                rejected.insert(candidate)
+            }
+        }
+        _ = try database.assignSourceKeyPrefix(
+            for: sourceRoot,
+            bucket: bucket,
+            layout: newSourceLayout,
+            computerName: name,
+            rejecting: rejected
+        )
+    }
+
     static func runLockURL(for database: DatabaseService) -> URL {
         database.databaseURL.deletingLastPathComponent()
             .appendingPathComponent(database.databaseURL.lastPathComponent + ".backup.lock")
@@ -780,7 +857,9 @@ final class BackupEngine: @unchecked Sendable {
         sourceRoot: String,
         scanToken: String,
         sourceRootURL: URL,
-        database: DatabaseService
+        bucket: String,
+        database: DatabaseService,
+        keyConflicts: KeyConflictCollector
     ) throws -> [PendingUploadPlan] {
         let pendingFiles = try database.syncScannedFilesBatch(
             scannedBatch,
@@ -790,7 +869,9 @@ final class BackupEngine: @unchecked Sendable {
         return try makeUploadPlans(
             pendingFiles: pendingFiles,
             sourceRootURL: sourceRootURL,
-            database: database
+            bucket: bucket,
+            database: database,
+            keyConflicts: keyConflicts
         )
     }
 
@@ -910,6 +991,7 @@ final class BackupEngine: @unchecked Sendable {
             let retryPlans = try makeUploadPlans(
                 pendingFiles: pendingFiles,
                 sourceRootURL: sourceRootURL,
+                bucket: bucket,
                 database: database
             )
 
@@ -1133,7 +1215,9 @@ final class BackupEngine: @unchecked Sendable {
     private func makeUploadPlans(
         pendingFiles: [FileRecord],
         sourceRootURL: URL,
-        database: DatabaseService
+        bucket: String,
+        database: DatabaseService,
+        keyConflicts: KeyConflictCollector? = nil
     ) throws -> [PendingUploadPlan] {
         let orderedPendingFiles = pendingFiles.sorted { lhs, rhs in
             lhs.relativePath < rhs.relativePath
@@ -1141,6 +1225,8 @@ final class BackupEngine: @unchecked Sendable {
 
         var plans: [PendingUploadPlan] = []
         plans.reserveCapacity(orderedPendingFiles.count)
+        var keyPrefixCache: [String: String] = [:]
+        var otherPrefixesCache: [String: [String]] = [:]
 
         for record in orderedPendingFiles {
             try Task.checkCancellation()
@@ -1156,9 +1242,22 @@ final class BackupEngine: @unchecked Sendable {
             ) else {
                 continue
             }
-            let objectKey = record.glacierKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                ? Self.objectKey(from: record.relativePath)
-                : record.glacierKey
+            let objectKey = try Self.objectKey(for: record, database: database, prefixCache: &keyPrefixCache)
+            // A top-level source could gain a path that is another source's bucket folder. Leave such files
+            // pending rather than overwrite the other source's objects.
+            if try Self.sourcePrefix(for: record.sourcePath, database: database, prefixCache: &keyPrefixCache).isEmpty {
+                let otherPrefixes: [String]
+                if let cached = otherPrefixesCache[record.sourcePath] {
+                    otherPrefixes = cached
+                } else {
+                    otherPrefixes = try database.otherSourceKeyPrefixes(excluding: record.sourcePath, bucket: bucket)
+                    otherPrefixesCache[record.sourcePath] = otherPrefixes
+                }
+                if otherPrefixes.contains(where: { SourceKeyPrefix.key(objectKey, isInside: $0) }) {
+                    keyConflicts?.record(relativePath: record.relativePath)
+                    continue
+                }
+            }
             plans.append(
                 PendingUploadPlan(
                     recordID: recordID,
@@ -1324,10 +1423,16 @@ final class BackupEngine: @unchecked Sendable {
         database: DatabaseService,
         glacierClient: GlacierClient,
         auditTracker: RemoteAuditTracker? = nil,
+        keyConflicts: KeyConflictCollector? = nil,
         onPendingPlansBatch: (([PendingUploadPlan]) async throws -> Void)? = nil
     ) async throws {
         var lastRelativePath: String?
         let notVerifiedSince = Date().addingTimeInterval(-Self.remoteAuditInterval)
+        // A top-level source must not re-upload into another source's folder in this bucket. That can happen
+        // when the top-level source switches to a bucket where that folder already belongs to someone else.
+        let otherPrefixes: [String] = try database.sourceKeyPrefix(for: sourceRoot)?.isEmpty == true
+            ? database.otherSourceKeyPrefixes(excluding: sourceRoot, bucket: bucket)
+            : []
 
         while true {
             let uploadedFiles = try database.uploadedFiles(
@@ -1345,14 +1450,17 @@ final class BackupEngine: @unchecked Sendable {
 
             lastRelativePath = uploadedFiles.last?.relativePath
 
-            let auditTargets = uploadedFiles.compactMap { record -> PendingUploadPlan? in
+            var keyPrefixCache: [String: String] = [:]
+            let auditTargets = try uploadedFiles.compactMap { record -> PendingUploadPlan? in
                 guard let recordID = record.id else {
                     return nil
                 }
                 let localFileURL = sourceRootURL.appendingPathComponent(record.relativePath)
-                let objectKey = record.glacierKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    ? Self.objectKey(from: record.relativePath)
-                    : record.glacierKey
+                let objectKey = try Self.objectKey(for: record, database: database, prefixCache: &keyPrefixCache)
+                if otherPrefixes.contains(where: { SourceKeyPrefix.key(objectKey, isInside: $0) }) {
+                    keyConflicts?.record(relativePath: record.relativePath)
+                    return nil
+                }
                 return PendingUploadPlan(
                     recordID: recordID,
                     relativePath: record.relativePath,
@@ -1679,9 +1787,31 @@ final class BackupEngine: @unchecked Sendable {
         }
     }
 
-    private static func objectKey(from relativePath: String) -> String {
-        relativePath
-            .replacingOccurrences(of: "\\", with: "/")
-            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+    /// The key a file was uploaded to, or for a file not uploaded yet, the key under its source's bucket prefix.
+    private static func objectKey(
+        for record: FileRecord,
+        database: DatabaseService,
+        prefixCache: inout [String: String]
+    ) throws -> String {
+        if !record.glacierKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return record.glacierKey
+        }
+        let prefix = try sourcePrefix(for: record.sourcePath, database: database, prefixCache: &prefixCache)
+        return SourceKeyPrefix.objectKey(prefix: prefix, relativePath: record.relativePath)
+    }
+
+    private static func sourcePrefix(
+        for sourcePath: String,
+        database: DatabaseService,
+        prefixCache: inout [String: String]
+    ) throws -> String {
+        if let cached = prefixCache[sourcePath] {
+            return cached
+        }
+        guard let stored = try database.sourceKeyPrefix(for: sourcePath) else {
+            throw BackupEngineError.missingSourceKeyPrefix(sourcePath)
+        }
+        prefixCache[sourcePath] = stored
+        return stored
     }
 }

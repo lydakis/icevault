@@ -15,6 +15,7 @@ final class BackupEngineTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: sourceRoot) }
 
         let backupEngine = BackupEngine(
+            newSourceLayout: .bucketRoot,
             scanner: FileScanner(),
             fileManager: .default,
             database: nil,
@@ -62,6 +63,7 @@ final class BackupEngineTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: sourceRoot) }
 
         let backupEngine = BackupEngine(
+            newSourceLayout: .bucketRoot,
             scanner: FileScanner(),
             fileManager: .default,
             database: try makeDatabaseService(),
@@ -100,6 +102,7 @@ final class BackupEngineTests: XCTestCase {
         let database = try makeDatabaseService()
         let mockS3 = MockBackupEngineS3Client()
         let backupEngine = BackupEngine(
+            newSourceLayout: .bucketRoot,
             scanner: FileScanner(),
             fileManager: .default,
             database: database,
@@ -146,6 +149,7 @@ final class BackupEngineTests: XCTestCase {
         let database = try makeDatabaseService()
         let mockS3 = MockBackupEngineS3Client()
         let backupEngine = BackupEngine(
+            newSourceLayout: .bucketRoot,
             scanner: FileScanner(),
             fileManager: .default,
             database: database,
@@ -199,6 +203,7 @@ final class BackupEngineTests: XCTestCase {
         let database = try makeDatabaseService()
         let mockS3 = MockBackupEngineS3Client()
         let backupEngine = BackupEngine(
+            newSourceLayout: .bucketRoot,
             scanner: FileScanner(),
             fileManager: .default,
             database: database,
@@ -238,6 +243,7 @@ final class BackupEngineTests: XCTestCase {
         let database = try makeDatabaseService()
         let mockS3 = MockBackupEngineS3Client()
         let backupEngine = BackupEngine(
+            newSourceLayout: .bucketRoot,
             scanner: FileScanner(),
             fileManager: .default,
             database: database,
@@ -278,6 +284,7 @@ final class BackupEngineTests: XCTestCase {
         let database = try makeDatabaseService()
         let s3Client = ConcurrencyTrackingBackupEngineS3Client(putObjectDelayNanoseconds: 120_000_000)
         let backupEngine = BackupEngine(
+            newSourceLayout: .bucketRoot,
             scanner: FileScanner(),
             fileManager: .default,
             database: database,
@@ -392,6 +399,7 @@ final class BackupEngineTests: XCTestCase {
         let database = try makeDatabaseService()
         let s3Client = ConcurrencyTrackingBackupEngineS3Client(putObjectDelayNanoseconds: 600_000_000)
         let backupEngine = BackupEngine(
+            newSourceLayout: .bucketRoot,
             scanner: FileScanner(),
             fileManager: .default,
             database: database,
@@ -456,6 +464,7 @@ final class BackupEngineTests: XCTestCase {
         )
 
         let backupEngine = BackupEngine(
+            newSourceLayout: .bucketRoot,
             scanner: FileScanner(),
             fileManager: .default,
             database: database,
@@ -526,6 +535,7 @@ final class BackupEngineTests: XCTestCase {
         )
 
         let backupEngine = BackupEngine(
+            newSourceLayout: .bucketRoot,
             scanner: FileScanner(),
             fileManager: .default,
             database: database,
@@ -591,6 +601,7 @@ final class BackupEngineTests: XCTestCase {
         mockS3.defaultHeadObjectError = MockHTTPStatusCodeError(statusCode: .notFound)
 
         let backupEngine = BackupEngine(
+            newSourceLayout: .bucketRoot,
             scanner: FileScanner(),
             fileManager: .default,
             database: database,
@@ -635,6 +646,7 @@ final class BackupEngineTests: XCTestCase {
         mockS3.defaultHeadObjectError = MockHTTPStatusCodeError(statusCode: .forbidden)
 
         let backupEngine = BackupEngine(
+            newSourceLayout: .bucketRoot,
             scanner: FileScanner(),
             fileManager: .default,
             database: database,
@@ -680,6 +692,7 @@ final class BackupEngineTests: XCTestCase {
         mockS3.headObjectErrorsByKey["nested/file.txt"] = TestError.syntheticHeadValidationFailure
 
         let backupEngine = BackupEngine(
+            newSourceLayout: .bucketRoot,
             scanner: FileScanner(),
             fileManager: .default,
             database: database,
@@ -740,6 +753,7 @@ final class BackupEngineTests: XCTestCase {
         mockS3.headObjectErrorsByKey["existing.txt"] = TestError.syntheticHeadValidationFailure
 
         let backupEngine = BackupEngine(
+            newSourceLayout: .bucketRoot,
             scanner: FileScanner(),
             fileManager: .default,
             database: database,
@@ -808,6 +822,7 @@ final class BackupEngineTests: XCTestCase {
         mockS3.defaultHeadObjectError = MockHTTPStatusCodeError(statusCode: .forbidden)
 
         let backupEngine = BackupEngine(
+            newSourceLayout: .bucketRoot,
             scanner: FileScanner(),
             fileManager: .default,
             database: database,
@@ -871,6 +886,7 @@ final class BackupEngineTests: XCTestCase {
         )
 
         let backupEngine = BackupEngine(
+            newSourceLayout: .bucketRoot,
             scanner: FileScanner(),
             fileManager: .default,
             database: database,
@@ -923,6 +939,7 @@ final class BackupEngineTests: XCTestCase {
 
         let mockS3 = MockBackupEngineS3Client()
         let backupEngine = BackupEngine(
+            newSourceLayout: .bucketRoot,
             scanner: FileScanner(),
             fileManager: .default,
             database: database,
@@ -981,6 +998,7 @@ final class BackupEngineTests: XCTestCase {
         mockS3.defaultHeadObjectError = MockHTTPStatusCodeError(statusCode: .notFound)
 
         let backupEngine = BackupEngine(
+            newSourceLayout: .bucketRoot,
             scanner: FileScanner(),
             fileManager: .default,
             database: database,
@@ -1025,6 +1043,7 @@ final class BackupEngineTests: XCTestCase {
     func testRunFailsWhenSourceDirectoryDoesNotExist() async throws {
         let missingPath = "/tmp/icevault-missing-\(UUID().uuidString)"
         let backupEngine = BackupEngine(
+            newSourceLayout: .bucketRoot,
             scanner: FileScanner(),
             fileManager: .default,
             database: try makeDatabaseService(),
@@ -1069,6 +1088,7 @@ final class BackupEngineTests: XCTestCase {
         let database = try makeDatabaseService()
         let mockS3 = ConcurrencyTrackingBackupEngineS3Client(putObjectDelayNanoseconds: 120_000_000)
         let backupEngine = BackupEngine(
+            newSourceLayout: .bucketRoot,
             scanner: FileScanner(),
             fileManager: .default,
             database: database,
@@ -1148,6 +1168,7 @@ final class BackupEngineTests: XCTestCase {
             failingKey: "beta.txt"
         )
         let backupEngine = BackupEngine(
+            newSourceLayout: .bucketRoot,
             scanner: FileScanner(),
             fileManager: .default,
             database: database,
@@ -1211,6 +1232,7 @@ final class BackupEngineTests: XCTestCase {
         let database = try makeDatabaseService()
         let mockS3 = MockBackupEngineS3Client()
         let backupEngine = BackupEngine(
+            newSourceLayout: .bucketRoot,
             scanner: FileScanner(),
             fileManager: missingFileManager,
             database: database,
@@ -1280,6 +1302,7 @@ final class BackupEngineTests: XCTestCase {
             )
         )
         let backupEngine = BackupEngine(
+            newSourceLayout: .bucketRoot,
             scanner: FileScanner(),
             fileManager: .default,
             database: database,
@@ -1339,6 +1362,7 @@ final class BackupEngineTests: XCTestCase {
         let database = try makeDatabaseService()
         let mockS3 = CancelIgnoringSequencedBackupEngineS3Client()
         let backupEngine = BackupEngine(
+            newSourceLayout: .bucketRoot,
             scanner: FileScanner(),
             fileManager: .default,
             database: database,
@@ -1396,6 +1420,7 @@ final class BackupEngineTests: XCTestCase {
         let database = try makeDatabaseService()
         let mockS3 = FinalUploadGatedBackupEngineS3Client(gatedKey: "two.txt")
         let backupEngine = BackupEngine(
+            newSourceLayout: .bucketRoot,
             scanner: FileScanner(),
             fileManager: .default,
             database: database,
@@ -1458,6 +1483,7 @@ final class BackupEngineTests: XCTestCase {
         let database = try makeDatabaseService()
         let mockS3 = FinalUploadGatedBackupEngineS3Client(gatedKey: "two.txt")
         let backupEngine = BackupEngine(
+            newSourceLayout: .bucketRoot,
             scanner: FileScanner(),
             fileManager: .default,
             database: database,
@@ -1531,6 +1557,7 @@ final class BackupEngineTests: XCTestCase {
         let database = try makeDatabaseService()
         let mockS3 = MockBackupEngineS3Client()
         let backupEngine = BackupEngine(
+            newSourceLayout: .bucketRoot,
             scanner: scanner,
             fileManager: .default,
             database: database,
@@ -1609,6 +1636,7 @@ final class BackupEngineTests: XCTestCase {
         let database = try makeDatabaseService()
         let mockS3 = CancelIgnoringSequencedBackupEngineS3Client()
         let backupEngine = BackupEngine(
+            newSourceLayout: .bucketRoot,
             scanner: scanner,
             fileManager: .default,
             database: database,
@@ -1706,6 +1734,7 @@ final class BackupEngineTests: XCTestCase {
         let database = try makeDatabaseService()
         let mockS3 = CancelIgnoringSequencedBackupEngineS3Client()
         let backupEngine = BackupEngine(
+            newSourceLayout: .bucketRoot,
             scanner: scanner,
             fileManager: .default,
             database: database,
@@ -1784,6 +1813,7 @@ final class BackupEngineTests: XCTestCase {
             failingKey: failingRelativePath
         )
         let backupEngine = BackupEngine(
+            newSourceLayout: .bucketRoot,
             scanner: scanner,
             fileManager: .default,
             database: database,
@@ -1874,6 +1904,7 @@ final class BackupEngineTests: XCTestCase {
         let database = try makeDatabaseService()
         let s3Client = ForbiddenFailureBackupEngineS3Client(failingKey: failingRelativePath)
         let backupEngine = BackupEngine(
+            newSourceLayout: .bucketRoot,
             scanner: scanner,
             fileManager: .default,
             database: database,
@@ -2039,6 +2070,7 @@ final class BackupEngineTests: XCTestCase {
             statusCode: .badRequest
         )
         let backupEngine = BackupEngine(
+            newSourceLayout: .bucketRoot,
             scanner: scanner,
             fileManager: .default,
             database: database,
@@ -2130,6 +2162,7 @@ final class BackupEngineTests: XCTestCase {
             failureMessage: "ExpiredToken: The security token included in the request is expired"
         )
         let backupEngine = BackupEngine(
+            newSourceLayout: .bucketRoot,
             scanner: scanner,
             fileManager: .default,
             database: database,
@@ -2198,6 +2231,7 @@ final class BackupEngineTests: XCTestCase {
         let database = try makeDatabaseService()
         let mockS3 = FailOnceBackupEngineS3Client(transientFailureKey: relativePath)
         let backupEngine = BackupEngine(
+            newSourceLayout: .bucketRoot,
             scanner: FileScanner(),
             fileManager: .default,
             database: database,
@@ -2255,6 +2289,7 @@ final class BackupEngineTests: XCTestCase {
             failingKey: failingRelativePath
         )
         let backupEngine = BackupEngine(
+            newSourceLayout: .bucketRoot,
             scanner: FileScanner(),
             fileManager: .default,
             database: database,
@@ -2319,6 +2354,7 @@ final class BackupEngineTests: XCTestCase {
             failingKey: failingRelativePath
         )
         let backupEngine = BackupEngine(
+            newSourceLayout: .bucketRoot,
             scanner: FileScanner(),
             fileManager: .default,
             database: database,
@@ -2416,6 +2452,7 @@ final class BackupEngineTests: XCTestCase {
             multipartFailureKey: multipartFailureRelativePath
         )
         let backupEngine = BackupEngine(
+            newSourceLayout: .bucketRoot,
             scanner: scanner,
             fileManager: .default,
             database: database,
@@ -2495,6 +2532,7 @@ final class BackupEngineTests: XCTestCase {
         let database = try makeDatabaseService()
         let mockS3 = CancelIgnoringSequencedBackupEngineS3Client()
         let backupEngine = BackupEngine(
+            newSourceLayout: .bucketRoot,
             scanner: scanner,
             fileManager: .default,
             database: database,
@@ -2574,6 +2612,7 @@ final class BackupEngineTests: XCTestCase {
         let database = try makeDatabaseService()
         let mockS3 = CancelIgnoringSequencedBackupEngineS3Client()
         let backupEngine = BackupEngine(
+            newSourceLayout: .bucketRoot,
             scanner: scanner,
             fileManager: .default,
             database: database,
@@ -2654,6 +2693,7 @@ final class BackupEngineTests: XCTestCase {
         let s3Client = ConcurrencyTrackingBackupEngineS3Client(putObjectDelayNanoseconds: 0)
 
         let backupEngine = BackupEngine(
+            newSourceLayout: .bucketRoot,
             scanner: FileScanner(),
             fileManager: .default,
             database: database,
@@ -2739,6 +2779,7 @@ final class BackupEngineTests: XCTestCase {
             failingKey: failingRelativePath
         )
         let backupEngine = BackupEngine(
+            newSourceLayout: .bucketRoot,
             scanner: FileScanner(),
             fileManager: .default,
             database: database,
@@ -2859,6 +2900,7 @@ final class BackupEngineTests: XCTestCase {
         let database = try makeDatabaseService()
         let s3Client = makeS3Client(failingRelativePath)
         let backupEngine = BackupEngine(
+            newSourceLayout: .bucketRoot,
             scanner: scanner,
             fileManager: .default,
             database: database,

@@ -427,6 +427,7 @@ final class DailyReliabilityTests: XCTestCase {
         let database = try DatabaseService(databaseURL: databaseDirectory.appendingPathComponent("icevault.sqlite"))
         let s3 = MockBackupEngineS3Client()
         let engine = BackupEngine(
+            newSourceLayout: .bucketRoot,
             scanner: FileScanner(),
             fileManager: .default,
             database: database,

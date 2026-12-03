@@ -489,6 +489,16 @@ final class AppState: ObservableObject {
         )
     }
 
+    /// Where a source folder's files are stored in the bucket, for display. Nil when the folder hasn't been
+    /// backed up yet (its folder is chosen on the first backup). An empty string means the top level of the bucket.
+    func bucketFolder(forSource sourcePath: String) -> String? {
+        let sourceRoot = Self.trimmed(sourcePath)
+        guard !sourceRoot.isEmpty, let databaseService else {
+            return nil
+        }
+        return try? databaseService.sourceKeyPrefix(for: sourceRoot)
+    }
+
     var sourceInventoryStatusText: String? {
         guard let sourceInventorySummary, sourceInventorySummary.totalFiles > 0 else {
             return nil

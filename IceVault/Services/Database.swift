@@ -518,6 +518,190 @@ final class DatabaseService: @unchecked Sendable {
         }
     }
 
+    // MARK: - Per-source key prefixes
+
+    /// The bucket prefix assigned to a source folder, or nil if it hasn't been backed up since prefixes existed.
+    /// An empty string means the source uses the original layout at the top level of the bucket.
+    func sourceKeyPrefix(for sourceRoot: String) throws -> String? {
+        try dbQueue.read { db in
+            try String.fetchOne(
+                db,
+                sql: "SELECT keyPrefix FROM \(Self.sourceKeyPrefixTableName) WHERE sourcePath = ?",
+                arguments: [sourceRoot]
+            )
+        }
+    }
+
+    /// Returns the bucket prefix for a source folder, choosing and storing one the first time it is asked.
+    ///
+    /// A source that already has files uploaded under the original layout keeps the empty prefix, so its
+    /// existing objects stay where they are. Otherwise the prefix is `<computer>/<folder>`, with `-2`, `-3`, ...
+    /// added to the folder name if that would overlap a prefix or uploaded key that is already in use.
+    func assignSourceKeyPrefix(
+        for sourceRoot: String,
+        bucket: String,
+        layout: SourceKeyPrefix.NewSourceLayout,
+        computerName: String,
+        rejecting rejectedPrefixes: Set<String> = []
+    ) throws -> String {
+        try dbQueue.write { db in
+            if let existing = try String.fetchOne(
+                db,
+                sql: "SELECT keyPrefix FROM \(Self.sourceKeyPrefixTableName) WHERE sourcePath = ?",
+                arguments: [sourceRoot]
+            ) {
+                try Self.recordSourceBucket(sourceRoot: sourceRoot, bucket: bucket, db: db)
+                return existing
+            }
+
+            let prefix = try Self.proposedSourceKeyPrefix(
+                for: sourceRoot,
+                layout: layout,
+                computerName: computerName,
+                rejecting: rejectedPrefixes,
+                db: db
+            )
+
+            try db.execute(
+                sql: """
+                INSERT INTO \(Self.sourceKeyPrefixTableName) (sourcePath, keyPrefix, assignedAt)
+                VALUES (?, ?, ?)
+                """,
+                arguments: [sourceRoot, prefix, Date()]
+            )
+            try Self.recordSourceBucket(sourceRoot: sourceRoot, bucket: bucket, db: db)
+            return prefix
+        }
+    }
+
+    /// The prefix `assignSourceKeyPrefix` would choose, without storing it. Lets the caller check the bucket
+    /// for objects already under a candidate and pass the taken ones back as `rejecting`.
+    func proposeSourceKeyPrefix(
+        for sourceRoot: String,
+        layout: SourceKeyPrefix.NewSourceLayout,
+        computerName: String,
+        rejecting rejectedPrefixes: Set<String> = []
+    ) throws -> String {
+        try dbQueue.read { db in
+            try Self.proposedSourceKeyPrefix(
+                for: sourceRoot,
+                layout: layout,
+                computerName: computerName,
+                rejecting: rejectedPrefixes,
+                db: db
+            )
+        }
+    }
+
+    private static func proposedSourceKeyPrefix(
+        for sourceRoot: String,
+        layout: SourceKeyPrefix.NewSourceLayout,
+        computerName: String,
+        rejecting rejectedPrefixes: Set<String>,
+        db: Database
+    ) throws -> String {
+        // Uploaded files, or a multipart upload in progress (resumed by key), mean the source already has
+        // objects at the top level of the bucket.
+        let hasLegacyUploads = try Bool.fetchOne(
+            db,
+            sql: """
+            SELECT EXISTS(
+                SELECT 1 FROM \(FileRecord.databaseTableName)
+                WHERE sourcePath = ? AND (uploadedAt IS NOT NULL OR glacierKey != '')
+            ) OR EXISTS(
+                SELECT 1 FROM \(MultipartUploadRecord.databaseTableName) AS upload
+                JOIN \(FileRecord.databaseTableName) AS file ON file.id = upload.fileRecordId
+                WHERE file.sourcePath = ?
+            )
+            """,
+            arguments: [sourceRoot, sourceRoot]
+        ) ?? false
+
+        if hasLegacyUploads || layout == .bucketRoot {
+            return ""
+        }
+
+        var attempt = 1
+        var candidate = SourceKeyPrefix.candidate(sourceRoot: sourceRoot, computerName: computerName, attempt: attempt)
+        while try rejectedPrefixes.contains(candidate)
+            || isKeyPrefixInUse(candidate, excludingSource: sourceRoot, db: db) {
+            attempt += 1
+            candidate = SourceKeyPrefix.candidate(sourceRoot: sourceRoot, computerName: computerName, attempt: attempt)
+        }
+        return candidate
+    }
+
+    /// True if `sourceRoot` has backed up to `bucket` before.
+    func hasSourceUsedBucket(_ sourceRoot: String, bucket: String) throws -> Bool {
+        try dbQueue.read { db in
+            try Bool.fetchOne(
+                db,
+                sql: "SELECT EXISTS(SELECT 1 FROM \(Self.sourceKeyPrefixBucketTableName) WHERE sourcePath = ? AND bucket = ?)",
+                arguments: [sourceRoot, bucket]
+            ) ?? false
+        }
+    }
+
+    /// Remembers every bucket a source has backed up to, since its objects stay in each one.
+    private static func recordSourceBucket(sourceRoot: String, bucket: String, db: Database) throws {
+        try db.execute(
+            sql: "INSERT OR IGNORE INTO \(sourceKeyPrefixBucketTableName) (sourcePath, bucket) VALUES (?, ?)",
+            arguments: [sourceRoot, bucket]
+        )
+    }
+
+    /// The non-empty prefixes of every source except `sourceRoot` that has ever backed up to `bucket`.
+    func otherSourceKeyPrefixes(excluding sourceRoot: String, bucket: String) throws -> [String] {
+        try dbQueue.read { db in
+            try String.fetchAll(
+                db,
+                sql: """
+                SELECT DISTINCT prefix.keyPrefix
+                FROM \(Self.sourceKeyPrefixTableName) AS prefix
+                JOIN \(Self.sourceKeyPrefixBucketTableName) AS used ON used.sourcePath = prefix.sourcePath
+                WHERE prefix.sourcePath != ? AND prefix.keyPrefix != '' AND used.bucket = ?
+                """,
+                arguments: [sourceRoot, bucket]
+            )
+        }
+    }
+
+    private static let sourceKeyPrefixTableName = "sourceKeyPrefixes"
+    private static let sourceKeyPrefixBucketTableName = "sourceKeyPrefixBuckets"
+
+    /// True if `candidate` equals or nests with another source's prefix, or if any uploaded key of another
+    /// source already lives under `candidate/`.
+    private static func isKeyPrefixInUse(_ candidate: String, excludingSource sourceRoot: String, db: Database) throws -> Bool {
+        let folderStart = candidate + "/"
+        // "0" sorts right after "/", so [candidate/, candidate0) is every key that starts with "candidate/".
+        let folderEnd = candidate + "0"
+        let prefixClash = try Bool.fetchOne(
+            db,
+            sql: """
+            SELECT EXISTS(
+                SELECT 1 FROM \(sourceKeyPrefixTableName)
+                WHERE sourcePath != ? AND keyPrefix != ''
+                  AND (keyPrefix = ? OR (keyPrefix >= ? AND keyPrefix < ?) OR (? >= keyPrefix || '/' AND ? < keyPrefix || '0'))
+            )
+            """,
+            arguments: [sourceRoot, candidate, folderStart, folderEnd, candidate, candidate]
+        ) ?? false
+        if prefixClash {
+            return true
+        }
+        return try Bool.fetchOne(
+            db,
+            sql: """
+            SELECT EXISTS(
+                SELECT 1 FROM \(FileRecord.databaseTableName)
+                WHERE sourcePath != ? AND glacierKey != ''
+                  AND (glacierKey = ? OR (glacierKey >= ? AND glacierKey < ?))
+            )
+            """,
+            arguments: [sourceRoot, candidate, folderStart, folderEnd]
+        ) ?? false
+    }
+
     private static func defaultDatabaseURL() throws -> URL {
         let fileManager = FileManager.default
         let appSupportURL = try fileManager.url(
@@ -624,6 +808,20 @@ final class DatabaseService: @unchecked Sendable {
         migrator.registerMigration("addFileRecordRemoteVerifiedBucket") { db in
             try db.alter(table: FileRecord.databaseTableName) { table in
                 table.add(column: "remoteVerifiedBucket", .text)
+            }
+        }
+
+        migrator.registerMigration("createSourceKeyPrefixes") { db in
+            try db.create(table: DatabaseService.sourceKeyPrefixTableName) { table in
+                table.primaryKey("sourcePath", .text)
+                table.column("keyPrefix", .text).notNull()
+                table.column("assignedAt", .datetime).notNull()
+            }
+            try db.create(table: DatabaseService.sourceKeyPrefixBucketTableName) { table in
+                table.column("sourcePath", .text).notNull()
+                    .references(DatabaseService.sourceKeyPrefixTableName, column: "sourcePath", onDelete: .cascade)
+                table.column("bucket", .text).notNull()
+                table.primaryKey(["sourcePath", "bucket"])
             }
         }
 
