@@ -1,3 +1,4 @@
+import AWSS3
 import Foundation
 import XCTest
 @testable import IceVault
@@ -308,10 +309,33 @@ final class SourceKeyPrefixTests: XCTestCase {
         XCTAssertEqual(try database.pendingFiles(for: sourceRoot.path).map(\.relativePath), ["Test-Mac/Docs/notes.txt"])
     }
 
+    func testNewSourceSkipsFolderNameThatAlreadyHasObjectsInTheBucket() async throws {
+        let parent = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: parent) }
+        let sourceRoot = parent.appendingPathComponent("Documents", isDirectory: true)
+        try FileManager.default.createDirectory(at: sourceRoot, withIntermediateDirectories: true)
+        try Data("report".utf8).write(to: sourceRoot.appendingPathComponent("report.pdf"))
+
+        let database = try makeDatabaseService()
+        let mockS3 = MockBackupEngineS3Client()
+        // Another Mac sharing the bucket already stored files under Test-Mac/Documents/.
+        let s3 = PrefixOccupiedS3Client(inner: mockS3, occupiedPrefixes: ["Test-Mac/Documents/"])
+
+        try await runBackup(sourceRoot: sourceRoot, database: database, s3: s3)
+
+        XCTAssertEqual(mockS3.putObjectInputs.compactMap(\.key), ["Test-Mac/Documents-2/report.pdf"])
+        XCTAssertEqual(s3.listedPrefixes, ["Test-Mac/Documents/", "Test-Mac/Documents-2/"])
+
+        // Later runs reuse the stored folder without asking the bucket again.
+        try Data("v2".utf8).write(to: sourceRoot.appendingPathComponent("report.pdf"))
+        try await runBackup(sourceRoot: sourceRoot, database: database, s3: s3)
+        XCTAssertEqual(s3.listedPrefixes.count, 2)
+    }
+
     // MARK: - Helpers
 
     @discardableResult
-    private func runBackup(sourceRoot: URL, database: DatabaseService, s3: MockBackupEngineS3Client) async throws -> BackupJob {
+    private func runBackup(sourceRoot: URL, database: DatabaseService, s3: any GlacierS3Client) async throws -> BackupJob {
         let backupEngine = BackupEngine(
             computerName: { "Test Mac" },
             scanner: FileScanner(),
@@ -350,5 +374,59 @@ final class SourceKeyPrefixTests: XCTestCase {
     private func makeDatabaseService() throws -> DatabaseService {
         let directory = try makeTempDirectory()
         return try DatabaseService(databaseURL: directory.appendingPathComponent("icevault.sqlite"))
+    }
+}
+
+/// Forwards to `MockBackupEngineS3Client`, but reports objects under the given prefixes when listed.
+private final class PrefixOccupiedS3Client: GlacierS3Client {
+    let inner: MockBackupEngineS3Client
+    let occupiedPrefixes: Set<String>
+    private(set) var listedPrefixes: [String] = []
+
+    init(inner: MockBackupEngineS3Client, occupiedPrefixes: Set<String>) {
+        self.inner = inner
+        self.occupiedPrefixes = occupiedPrefixes
+    }
+
+    func listObjectsV2(input: ListObjectsV2Input) async throws -> ListObjectsV2Output {
+        let prefix = input.prefix ?? ""
+        listedPrefixes.append(prefix)
+        return ListObjectsV2Output(keyCount: occupiedPrefixes.contains(prefix) ? 1 : 0)
+    }
+
+    func createMultipartUpload(input: CreateMultipartUploadInput) async throws -> CreateMultipartUploadOutput {
+        try await inner.createMultipartUpload(input: input)
+    }
+
+    func uploadPart(input: UploadPartInput) async throws -> UploadPartOutput {
+        try await inner.uploadPart(input: input)
+    }
+
+    func completeMultipartUpload(input: CompleteMultipartUploadInput) async throws -> CompleteMultipartUploadOutput {
+        try await inner.completeMultipartUpload(input: input)
+    }
+
+    func abortMultipartUpload(input: AbortMultipartUploadInput) async throws -> AbortMultipartUploadOutput {
+        try await inner.abortMultipartUpload(input: input)
+    }
+
+    func listParts(input: ListPartsInput) async throws -> ListPartsOutput {
+        try await inner.listParts(input: input)
+    }
+
+    func putObject(input: PutObjectInput) async throws -> PutObjectOutput {
+        try await inner.putObject(input: input)
+    }
+
+    func headObject(input: HeadObjectInput) async throws -> HeadObjectOutput {
+        try await inner.headObject(input: input)
+    }
+
+    func headBucket(input: HeadBucketInput) async throws -> HeadBucketOutput {
+        try await inner.headBucket(input: input)
+    }
+
+    func getBucketVersioning(input: GetBucketVersioningInput) async throws -> GetBucketVersioningOutput {
+        try await inner.getBucketVersioning(input: input)
     }
 }

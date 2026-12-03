@@ -526,7 +526,8 @@ final class DatabaseService: @unchecked Sendable {
         for sourceRoot: String,
         bucket: String,
         layout: SourceKeyPrefix.NewSourceLayout,
-        computerName: String
+        computerName: String,
+        rejecting rejectedPrefixes: Set<String> = []
     ) throws -> String {
         try dbQueue.write { db in
             if let existing = try String.fetchOne(
@@ -542,35 +543,13 @@ final class DatabaseService: @unchecked Sendable {
                 return existing
             }
 
-            // Uploaded files, or a multipart upload in progress (resumed by key), mean the source already has
-            // objects at the top level of the bucket.
-            let hasLegacyUploads = try Bool.fetchOne(
-                db,
-                sql: """
-                SELECT EXISTS(
-                    SELECT 1 FROM \(FileRecord.databaseTableName)
-                    WHERE sourcePath = ? AND (uploadedAt IS NOT NULL OR glacierKey != '')
-                ) OR EXISTS(
-                    SELECT 1 FROM \(MultipartUploadRecord.databaseTableName) AS upload
-                    JOIN \(FileRecord.databaseTableName) AS file ON file.id = upload.fileRecordId
-                    WHERE file.sourcePath = ?
-                )
-                """,
-                arguments: [sourceRoot, sourceRoot]
-            ) ?? false
-
-            let prefix: String
-            if hasLegacyUploads || layout == .bucketRoot {
-                prefix = ""
-            } else {
-                var attempt = 1
-                var candidate = SourceKeyPrefix.candidate(sourceRoot: sourceRoot, computerName: computerName, attempt: attempt)
-                while try Self.isKeyPrefixInUse(candidate, excludingSource: sourceRoot, db: db) {
-                    attempt += 1
-                    candidate = SourceKeyPrefix.candidate(sourceRoot: sourceRoot, computerName: computerName, attempt: attempt)
-                }
-                prefix = candidate
-            }
+            let prefix = try Self.proposedSourceKeyPrefix(
+                for: sourceRoot,
+                layout: layout,
+                computerName: computerName,
+                rejecting: rejectedPrefixes,
+                db: db
+            )
 
             try db.execute(
                 sql: """
@@ -581,6 +560,63 @@ final class DatabaseService: @unchecked Sendable {
             )
             return prefix
         }
+    }
+
+    /// The prefix `assignSourceKeyPrefix` would choose, without storing it. Lets the caller check the bucket
+    /// for objects already under a candidate and pass the taken ones back as `rejecting`.
+    func proposeSourceKeyPrefix(
+        for sourceRoot: String,
+        layout: SourceKeyPrefix.NewSourceLayout,
+        computerName: String,
+        rejecting rejectedPrefixes: Set<String> = []
+    ) throws -> String {
+        try dbQueue.read { db in
+            try Self.proposedSourceKeyPrefix(
+                for: sourceRoot,
+                layout: layout,
+                computerName: computerName,
+                rejecting: rejectedPrefixes,
+                db: db
+            )
+        }
+    }
+
+    private static func proposedSourceKeyPrefix(
+        for sourceRoot: String,
+        layout: SourceKeyPrefix.NewSourceLayout,
+        computerName: String,
+        rejecting rejectedPrefixes: Set<String>,
+        db: Database
+    ) throws -> String {
+        // Uploaded files, or a multipart upload in progress (resumed by key), mean the source already has
+        // objects at the top level of the bucket.
+        let hasLegacyUploads = try Bool.fetchOne(
+            db,
+            sql: """
+            SELECT EXISTS(
+                SELECT 1 FROM \(FileRecord.databaseTableName)
+                WHERE sourcePath = ? AND (uploadedAt IS NOT NULL OR glacierKey != '')
+            ) OR EXISTS(
+                SELECT 1 FROM \(MultipartUploadRecord.databaseTableName) AS upload
+                JOIN \(FileRecord.databaseTableName) AS file ON file.id = upload.fileRecordId
+                WHERE file.sourcePath = ?
+            )
+            """,
+            arguments: [sourceRoot, sourceRoot]
+        ) ?? false
+
+        if hasLegacyUploads || layout == .bucketRoot {
+            return ""
+        }
+
+        var attempt = 1
+        var candidate = SourceKeyPrefix.candidate(sourceRoot: sourceRoot, computerName: computerName, attempt: attempt)
+        while try rejectedPrefixes.contains(candidate)
+            || isKeyPrefixInUse(candidate, excludingSource: sourceRoot, db: db) {
+            attempt += 1
+            candidate = SourceKeyPrefix.candidate(sourceRoot: sourceRoot, computerName: computerName, attempt: attempt)
+        }
+        return candidate
     }
 
     /// The non-empty prefixes of every source except `sourceRoot` that last backed up to `bucket`.

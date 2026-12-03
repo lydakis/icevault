@@ -22,7 +22,8 @@ Each folder IceVault backs up gets its own folder in the bucket, named after the
 so backing up a second folder (or a second Mac) to the same bucket never overwrites the first. If the Mac is
 called "Sam's MacBook Pro" and IceVault backs up `/Users/sam`, the file `/Users/sam/Documents/Taxes/2025.pdf`
 is stored as `Sam-s-MacBook-Pro/sam/Documents/Taxes/2025.pdf`. Spaces and punctuation in the names become `-`.
-If two backed-up folders have the same name, the second one gets `-2` (for example `Sam-s-MacBook-Pro/Photos-2`).
+If that folder is already taken, for example because two backed-up folders have the same name or another
+Mac sharing the bucket already uses it, IceVault adds `-2`, `-3` and so on (for example `Sam-s-MacBook-Pro/Photos-2`).
 
 IceVault Settings shows the exact folder under "Source & Filters". You can also list what is in the bucket:
 

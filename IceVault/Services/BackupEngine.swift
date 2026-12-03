@@ -513,19 +513,19 @@ final class BackupEngine: @unchecked Sendable {
                 throw BackupEngineError.anotherBackupRunning
             }
             defer { runLock.release() }
-            // Chosen once per source folder and stored, so every later run uses the same bucket folder.
-            _ = try database.assignSourceKeyPrefix(
-                for: sourceRoot,
-                bucket: bucket,
-                layout: newSourceLayout,
-                computerName: computerName()
-            )
             let glacierClient = try glacierClientFactory(
                 settings.awsAccessKey,
                 settings.awsSecretKey,
                 settings.awsSessionToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : settings.awsSessionToken,
                 settings.awsRegion,
                 database
+            )
+            // Before aborting stale uploads: a multipart upload in progress keeps a source in the top-level layout.
+            try await assignSourceKeyPrefix(
+                sourceRoot: sourceRoot,
+                bucket: bucket,
+                database: database,
+                glacierClient: glacierClient
             )
             await glacierClient.abortStaleMultipartUploads(olderThan: Self.staleMultipartUploadThreshold)
             let versioningWarning = try await checkBucketVersioning(
@@ -785,6 +785,41 @@ final class BackupEngine: @unchecked Sendable {
             }
             throw error
         }
+    }
+
+    /// Chooses the source's bucket folder on its first backup and stores it, so every later run uses the same
+    /// one. A candidate that already has objects in the bucket (from another Mac sharing it, or an older
+    /// top-level backup) is skipped for the next `-2`, `-3`, ... name.
+    private func assignSourceKeyPrefix(
+        sourceRoot: String,
+        bucket: String,
+        database: DatabaseService,
+        glacierClient: GlacierClient
+    ) async throws {
+        let name = computerName()
+        var rejected: Set<String> = []
+        if try database.sourceKeyPrefix(for: sourceRoot) == nil {
+            while true {
+                let candidate = try database.proposeSourceKeyPrefix(
+                    for: sourceRoot,
+                    layout: newSourceLayout,
+                    computerName: name,
+                    rejecting: rejected
+                )
+                guard !candidate.isEmpty,
+                      try await glacierClient.hasObjects(underPrefix: candidate, bucket: bucket) else {
+                    break
+                }
+                rejected.insert(candidate)
+            }
+        }
+        _ = try database.assignSourceKeyPrefix(
+            for: sourceRoot,
+            bucket: bucket,
+            layout: newSourceLayout,
+            computerName: name,
+            rejecting: rejected
+        )
     }
 
     static func runLockURL(for database: DatabaseService) -> URL {

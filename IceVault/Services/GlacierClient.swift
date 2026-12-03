@@ -118,6 +118,7 @@ protocol GlacierS3Client {
     func headObject(input: HeadObjectInput) async throws -> HeadObjectOutput
     func headBucket(input: HeadBucketInput) async throws -> HeadBucketOutput
     func getBucketVersioning(input: GetBucketVersioningInput) async throws -> GetBucketVersioningOutput
+    func listObjectsV2(input: ListObjectsV2Input) async throws -> ListObjectsV2Output
 }
 
 extension GlacierS3Client {
@@ -128,6 +129,11 @@ extension GlacierS3Client {
     /// Test doubles default to a versioned bucket; `S3Client` provides the real implementation.
     func getBucketVersioning(input: GetBucketVersioningInput) async throws -> GetBucketVersioningOutput {
         GetBucketVersioningOutput(status: .enabled)
+    }
+
+    /// Test doubles default to an empty bucket; `S3Client` provides the real implementation.
+    func listObjectsV2(input: ListObjectsV2Input) async throws -> ListObjectsV2Output {
+        ListObjectsV2Output(keyCount: 0)
     }
 }
 
@@ -557,6 +563,22 @@ final class GlacierClient: @unchecked Sendable {
         default:
             return .disabled
         }
+    }
+
+    /// True if the bucket already has any current object at `prefix/...`, for example one uploaded by another
+    /// Mac or by an older IceVault that stored files at the top level of the bucket.
+    func hasObjects(underPrefix prefix: String, bucket: String) async throws -> Bool {
+        let trimmedBucket = bucket.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedBucket.isEmpty else {
+            throw GlacierClientError.invalidBucket
+        }
+
+        let output = try await performS3Operation("listObjectsV2") {
+            try await s3Client.listObjectsV2(
+                input: ListObjectsV2Input(bucket: trimmedBucket, maxKeys: 1, prefix: prefix + "/")
+            )
+        }
+        return (output.keyCount ?? 0) > 0 || !(output.contents ?? []).isEmpty
     }
 
     func validateRemoteObject(
