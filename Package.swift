@@ -30,7 +30,10 @@ let package = Package(
         ),
         .testTarget(
             name: "IceVaultTests",
-            dependencies: ["IceVault"],
+            dependencies: [
+                "IceVault",
+                .product(name: "KeychainAccess", package: "KeychainAccess")
+            ],
             path: "Tests/IceVaultTests"
         )
     ]

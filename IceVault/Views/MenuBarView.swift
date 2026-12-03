@@ -108,6 +108,7 @@ struct MenuBarView: View {
         .frame(width: 340)
         .onAppear {
             appState.refreshSSOSessionStatus()
+            appState.refreshCredentialAvailability()
             appState.reloadHistoryFromStorage()
         }
         .alert(

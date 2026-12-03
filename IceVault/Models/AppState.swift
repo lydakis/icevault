@@ -248,6 +248,8 @@ final class AppState: ObservableObject {
     private let backupNotifier: BackupNotifying
     private var backupHealthTimer: Timer?
     private var activeJobInventoryBaseline: SourceInventorySummary?
+    /// Set when the last credential lookup couldn't read the Keychain (for example, it was locked).
+    private(set) var lastKeychainReadError: KeychainServiceError?
 
     private static let settingsKey = "IceVault.settings"
     private static let historyKey = "IceVault.history"
@@ -604,8 +606,14 @@ final class AppState: ObservableObject {
         let keychainCredentials: AWSCredentials?
         do {
             keychainCredentials = try keychainService.loadCredentials()
+            lastKeychainReadError = nil
         } catch {
             keychainCredentials = nil
+            if let keychainError = error as? KeychainServiceError, keychainError.isKeychainAccessFailure {
+                lastKeychainReadError = keychainError
+            } else {
+                lastKeychainReadError = nil
+            }
         }
 
         return GlacierClient.resolveCredentials(
@@ -627,6 +635,11 @@ final class AppState: ObservableObject {
 
     func requestNotificationPermissionIfNeeded() {
         ssoTokenMonitor.requestNotificationPermissionIfNeeded()
+    }
+
+    /// Re-checks whether credentials can be read, e.g. after the user unlocks the Keychain.
+    func refreshCredentialAvailability() {
+        refreshCredentialState()
     }
 
     func refreshSSOSessionStatus() {
@@ -857,8 +870,19 @@ final class AppState: ObservableObject {
 
     private func executeBackup(job: BackupJob) async {
         var runtimeSettings = settings
+        let resolvedCredentials = resolveCredentials(preferredRegion: runtimeSettings.awsRegion)
 
-        if let resolvedCredentials = resolveCredentials(preferredRegion: runtimeSettings.awsRegion) {
+        // With access keys, a Keychain that can't be read (locked, or access denied) must fail the run
+        // with that reason, not a generic missing-credentials error or a silent switch to other credentials.
+        if settings.authenticationMethod == .staticKeys, let keychainError = lastKeychainReadError {
+            hasAvailableCredentials = false
+            credentialSource = nil
+            job.markFailed(keychainError.localizedDescription)
+            recordFinishedJob(job)
+            return
+        }
+
+        if let resolvedCredentials {
             runtimeSettings.awsAccessKey = resolvedCredentials.credentials.accessKey
             runtimeSettings.awsSecretKey = resolvedCredentials.credentials.secretKey
             runtimeSettings.awsSessionToken = Self.trimmed(resolvedCredentials.credentials.sessionToken ?? "")
@@ -883,6 +907,10 @@ final class AppState: ObservableObject {
             }
         }
 
+        recordFinishedJob(job)
+    }
+
+    private func recordFinishedJob(_ job: BackupJob) {
         // Another IceVault process (the scheduled backup) may have added entries since launch.
         var updatedHistory = Self.loadHistory(from: userDefaults, key: Self.historyKey)
         if updatedHistory.isEmpty {
