@@ -460,6 +460,23 @@ final class DatabaseService: @unchecked Sendable {
         }
     }
 
+    /// Records that the file's source owns its folder in `bucket`. Called right before the file's upload
+    /// starts, so an upload that reaches S3 but is never recorded (the app quits, or the response is lost)
+    /// doesn't leave the source mistaking its own object for another Mac's on the next run.
+    func confirmSourceBucket(forFileRecord id: Int64, bucket: String) throws {
+        try dbQueue.write { db in
+            try db.execute(
+                sql: """
+                UPDATE \(Self.sourceKeyPrefixBucketTableName)
+                SET confirmedAt = ?
+                WHERE bucket = ? AND confirmedAt IS NULL
+                  AND sourcePath = (SELECT sourcePath FROM \(FileRecord.databaseTableName) WHERE id = ?)
+                """,
+                arguments: [Date(), bucket, id]
+            )
+        }
+    }
+
     /// Records that the remote audit confirmed these objects, so they aren't checked again for a while.
     func markRemoteVerified(ids: [Int64], bucket: String? = nil, at date: Date = Date()) throws {
         guard !ids.isEmpty else {
@@ -637,6 +654,23 @@ final class DatabaseService: @unchecked Sendable {
             try Bool.fetchOne(
                 db,
                 sql: "SELECT EXISTS(SELECT 1 FROM \(Self.sourceKeyPrefixBucketTableName) WHERE sourcePath = ? AND bucket = ?)",
+                arguments: [sourceRoot, bucket]
+            ) ?? false
+        }
+    }
+
+    /// True once `sourceRoot` has started uploading into its folder in `bucket`. Until then the folder is only
+    /// reserved locally, so each run checks the bucket again before using it.
+    func hasSourceUploadedToBucket(_ sourceRoot: String, bucket: String) throws -> Bool {
+        try dbQueue.read { db in
+            try Bool.fetchOne(
+                db,
+                sql: """
+                SELECT EXISTS(
+                    SELECT 1 FROM \(Self.sourceKeyPrefixBucketTableName)
+                    WHERE sourcePath = ? AND bucket = ? AND confirmedAt IS NOT NULL
+                )
+                """,
                 arguments: [sourceRoot, bucket]
             ) ?? false
         }
@@ -823,6 +857,19 @@ final class DatabaseService: @unchecked Sendable {
                 table.column("bucket", .text).notNull()
                 table.primaryKey(["sourcePath", "bucket"])
             }
+        }
+
+        migrator.registerMigration("addSourceKeyPrefixBucketConfirmedAt") { db in
+            try db.alter(table: DatabaseService.sourceKeyPrefixBucketTableName) { table in
+                table.add(column: "confirmedAt", .datetime)
+            }
+            // Buckets recorded before this migration were already trusted as owned. File records can't prove
+            // otherwise (a changed file clears its uploadedAt and glacierKey), so keep that trust rather than
+            // mistaking a source's own earlier objects for another Mac's.
+            try db.execute(
+                sql: "UPDATE \(DatabaseService.sourceKeyPrefixBucketTableName) SET confirmedAt = ?",
+                arguments: [Date()]
+            )
         }
 
         return migrator
