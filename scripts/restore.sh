@@ -117,7 +117,20 @@ load_objects() {
   if [[ -n "${listing}" && "${listing}" != "None" ]]; then
     printf '%s\n' "${listing}" > "${OBJECTS_FILE}"
   fi
+
+  # The CLI's text output doesn't escape tabs or newlines inside keys, so a file name containing
+  # one would be split. Such lines don't have exactly two fields; refuse to guess at them.
+  local unparseable
+  unparseable=$(awk -F '\t' 'NF != 2' "${OBJECTS_FILE}" | wc -l | tr -d ' ')
+  if [[ "${unparseable}" -gt 0 ]]; then
+    UNPARSEABLE_KEYS="${unparseable}"
+    awk -F '\t' 'NF == 2' "${OBJECTS_FILE}" > "${OBJECTS_FILE}.ok"
+    mv "${OBJECTS_FILE}.ok" "${OBJECTS_FILE}"
+    echo "Warning: ${unparseable} listing line(s) belong to file names containing a tab or line break." >&2
+    echo "         Those files are skipped here; restore them by hand (see docs/RESTORE.md)." >&2
+  fi
 }
+UNPARSEABLE_KEYS=0
 
 # Prints archived keys (NUL-terminated) for xargs.
 archived_keys() {
@@ -218,6 +231,7 @@ case "${COMMAND}" in
     archived_keys | run_for_keys restore_one || rc=$?
     echo
     echo "Bulk restores finish within 48 hours, Standard within 12. Check progress with the status command."
+    [[ "${UNPARSEABLE_KEYS}" -eq 0 || "${rc}" -ne 0 ]] || rc=2
     exit "${rc}"
     ;;
   status)
@@ -244,6 +258,7 @@ case "${COMMAND}" in
     all_keys | run_for_keys verify_one || rc=$?
     echo
     echo "NO_HASH means IceVault had no hash for that file when it was uploaded; the file may still be fine."
+    [[ "${UNPARSEABLE_KEYS}" -eq 0 || "${rc}" -ne 0 ]] || rc=2
     exit "${rc}"
     ;;
   -h|--help)

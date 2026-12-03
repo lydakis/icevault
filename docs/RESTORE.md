@@ -36,7 +36,9 @@ scripts/restore.sh download --bucket my-backups --prefix "Documents/Taxes" --des
 scripts/restore.sh verify --bucket my-backups --prefix "Documents/Taxes" --dest ~/Restored --profile admin
 ```
 
-Leave out `--prefix` to restore everything. The restored copies stay readable for 7 days (`--days` changes that),
+Leave out `--prefix` to restore everything. The script skips, and warns about, any file whose name contains a
+tab or line break (the AWS CLI's listing can't represent those safely); restore those with the single-file
+commands under "Restore an older version of a file", leaving out `--version-id`. The restored copies stay readable for 7 days (`--days` changes that),
 then S3 deletes the temporary copies; the archived originals are untouched.
 
 `verify` reports, per file:
