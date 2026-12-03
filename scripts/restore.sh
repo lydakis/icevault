@@ -190,7 +190,7 @@ verify_one() {
     echo "NO_HASH	${key}"
     return 0
   fi
-  actual=$(shasum -a 256 "${local_path}" | awk '{ print $1 }')
+  actual=$(shasum -a 256 < "${local_path}" | awk '{ print $1 }')
   if [[ "${actual}" == "${expected}" ]]; then
     echo "OK	${key}"
   else
