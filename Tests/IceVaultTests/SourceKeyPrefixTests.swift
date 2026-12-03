@@ -374,6 +374,40 @@ final class SourceKeyPrefixTests: XCTestCase {
         XCTAssertFalse(try database.hasSourceUsedBucket(sourceRoot.path, bucket: "bucket"))
     }
 
+    func testTopLevelSourceAuditDoesNotReuploadIntoAnotherSourcesFolder() async throws {
+        let sourceRoot = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: sourceRoot) }
+        let fileURL = sourceRoot.appendingPathComponent("Test-Mac/Docs/report.pdf")
+        try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("report".utf8).write(to: fileURL)
+        let attributes = try FileManager.default.attributesOfItem(atPath: fileURL.path)
+
+        let database = try makeDatabaseService()
+        // Uploaded at the top level of another bucket by an older IceVault...
+        var legacy = FileRecord(
+            sourcePath: sourceRoot.path,
+            relativePath: "Test-Mac/Docs/report.pdf",
+            fileSize: Int64(truncating: attributes[.size] as! NSNumber),
+            modifiedAt: try XCTUnwrap(attributes[.modificationDate] as? Date),
+            sha256: "abc",
+            glacierKey: "Test-Mac/Docs/report.pdf",
+            uploadedAt: Date(timeIntervalSince1970: 1_700_000_000),
+            storageClass: FileRecord.deepArchiveStorageClass
+        )
+        try database.insertFile(&legacy)
+        _ = try database.assignSourceKeyPrefix(for: sourceRoot.path, bucket: "old-bucket", layout: .perSourceFolder, computerName: "Test Mac")
+        // ...while in this bucket another folder owns Test-Mac/Docs.
+        _ = try database.assignSourceKeyPrefix(for: "/Volumes/External/Docs", bucket: "bucket", layout: .perSourceFolder, computerName: "Test Mac")
+
+        let mockS3 = MockBackupEngineS3Client()
+        let job = try await runBackup(sourceRoot: sourceRoot, database: database, s3: mockS3)
+
+        XCTAssertTrue(mockS3.putObjectInputs.isEmpty)
+        XCTAssertFalse(mockS3.headObjectInputs.contains { $0.key == "Test-Mac/Docs/report.pdf" })
+        let warnings = await MainActor.run { job.warnings }
+        XCTAssertTrue(warnings.contains { $0.contains("another backed-up folder") }, "\(warnings)")
+    }
+
     // MARK: - Helpers
 
     @discardableResult

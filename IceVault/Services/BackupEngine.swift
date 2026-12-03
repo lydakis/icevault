@@ -710,11 +710,6 @@ final class BackupEngine: @unchecked Sendable {
                         }
 
                         try database.finishScan(for: sourceRoot, scanToken: scanToken)
-                        if let keyConflictSummary = keyConflicts.summary() {
-                            await MainActor.run {
-                                job.addWarning(keyConflictSummary)
-                            }
-                        }
                         try await validateUploadedFilesOnRemote(
                             sourceRoot: sourceRoot,
                             bucket: bucket,
@@ -723,6 +718,7 @@ final class BackupEngine: @unchecked Sendable {
                             database: database,
                             glacierClient: glacierClient,
                             auditTracker: remoteAuditTracker,
+                            keyConflicts: keyConflicts,
                             onPendingPlansBatch: { pendingPlans in
                                 try await self.enqueuePendingPlans(
                                     pendingPlans,
@@ -735,6 +731,11 @@ final class BackupEngine: @unchecked Sendable {
                         if let auditWarning = await remoteAuditTracker.warning() {
                             await MainActor.run {
                                 job.addWarning(auditWarning)
+                            }
+                        }
+                        if let keyConflictSummary = keyConflicts.summary() {
+                            await MainActor.run {
+                                job.addWarning(keyConflictSummary)
                             }
                         }
                         try Task.checkCancellation()
@@ -1418,10 +1419,16 @@ final class BackupEngine: @unchecked Sendable {
         database: DatabaseService,
         glacierClient: GlacierClient,
         auditTracker: RemoteAuditTracker? = nil,
+        keyConflicts: KeyConflictCollector? = nil,
         onPendingPlansBatch: (([PendingUploadPlan]) async throws -> Void)? = nil
     ) async throws {
         var lastRelativePath: String?
         let notVerifiedSince = Date().addingTimeInterval(-Self.remoteAuditInterval)
+        // A top-level source must not re-upload into another source's folder in this bucket. That can happen
+        // when the top-level source switches to a bucket where that folder already belongs to someone else.
+        let otherPrefixes: [String] = try database.sourceKeyPrefix(for: sourceRoot)?.isEmpty == true
+            ? database.otherSourceKeyPrefixes(excluding: sourceRoot, bucket: bucket)
+            : []
 
         while true {
             let uploadedFiles = try database.uploadedFiles(
@@ -1446,6 +1453,10 @@ final class BackupEngine: @unchecked Sendable {
                 }
                 let localFileURL = sourceRootURL.appendingPathComponent(record.relativePath)
                 let objectKey = try Self.objectKey(for: record, database: database, prefixCache: &keyPrefixCache)
+                if otherPrefixes.contains(where: { SourceKeyPrefix.key(objectKey, isInside: $0) }) {
+                    keyConflicts?.record(relativePath: record.relativePath)
+                    return nil
+                }
                 return PendingUploadPlan(
                     recordID: recordID,
                     relativePath: record.relativePath,
