@@ -436,13 +436,11 @@ final class DatabaseService: @unchecked Sendable {
         }
     }
 
-    /// Marks a file uploaded. With `bucket`, also records that the file's source now owns its folder in that
-    /// bucket, so later runs stop checking whether someone else's objects are there.
-    func markUploaded(id: Int64, glacierKey: String, bucket: String? = nil) throws {
-        try markUploaded(records: [(id: id, glacierKey: glacierKey)], bucket: bucket)
+    func markUploaded(id: Int64, glacierKey: String) throws {
+        try markUploaded(records: [(id: id, glacierKey: glacierKey)])
     }
 
-    func markUploaded(records: [(id: Int64, glacierKey: String)], bucket: String? = nil) throws {
+    func markUploaded(records: [(id: Int64, glacierKey: String)]) throws {
         guard !records.isEmpty else {
             return
         }
@@ -458,18 +456,24 @@ final class DatabaseService: @unchecked Sendable {
                     """,
                     arguments: [uploadedAt, record.glacierKey, FileRecord.deepArchiveStorageClass, record.id]
                 )
-                if let bucket {
-                    try db.execute(
-                        sql: """
-                        UPDATE \(Self.sourceKeyPrefixBucketTableName)
-                        SET confirmedAt = ?
-                        WHERE bucket = ? AND confirmedAt IS NULL
-                          AND sourcePath = (SELECT sourcePath FROM \(FileRecord.databaseTableName) WHERE id = ?)
-                        """,
-                        arguments: [uploadedAt, bucket, record.id]
-                    )
-                }
             }
+        }
+    }
+
+    /// Records that the file's source owns its folder in `bucket`. Called right before the file's upload
+    /// starts, so an upload that reaches S3 but is never recorded (the app quits, or the response is lost)
+    /// doesn't leave the source mistaking its own object for another Mac's on the next run.
+    func confirmSourceBucket(forFileRecord id: Int64, bucket: String) throws {
+        try dbQueue.write { db in
+            try db.execute(
+                sql: """
+                UPDATE \(Self.sourceKeyPrefixBucketTableName)
+                SET confirmedAt = ?
+                WHERE bucket = ? AND confirmedAt IS NULL
+                  AND sourcePath = (SELECT sourcePath FROM \(FileRecord.databaseTableName) WHERE id = ?)
+                """,
+                arguments: [Date(), bucket, id]
+            )
         }
     }
 
@@ -655,8 +659,8 @@ final class DatabaseService: @unchecked Sendable {
         }
     }
 
-    /// True once `sourceRoot` has uploaded at least one file into its folder in `bucket`. Until then the folder
-    /// is only reserved locally, so each run checks the bucket again before using it.
+    /// True once `sourceRoot` has started uploading into its folder in `bucket`. Until then the folder is only
+    /// reserved locally, so each run checks the bucket again before using it.
     func hasSourceUploadedToBucket(_ sourceRoot: String, bucket: String) throws -> Bool {
         try dbQueue.read { db in
             try Bool.fetchOne(
