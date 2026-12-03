@@ -1,4 +1,5 @@
 import AWSS3
+import CryptoKit
 import Foundation
 import XCTest
 @testable import IceVault
@@ -717,11 +718,73 @@ final class GlacierClientTests: XCTestCase {
             fileRecordId: fileRecordID
         )
 
+        // The stored hash ("sha-single") no longer matches the file, so the upload carries the hash of
+        // the bytes actually sent, S3 is asked to verify it, and the record is corrected.
+        let actualDigest = SHA256.hash(data: payload)
+        let actualHex = actualDigest.map { String(format: "%02x", $0) }.joined()
         XCTAssertEqual(s3.putObjectInputs.count, 1)
-        XCTAssertEqual(
-            s3.putObjectInputs.first?.metadata?[GlacierClient.sha256MetadataKey],
-            "sha-single"
+        XCTAssertEqual(s3.putObjectInputs.first?.metadata?[GlacierClient.sha256MetadataKey], actualHex)
+        XCTAssertEqual(s3.putObjectInputs.first?.checksumSHA256, Data(actualDigest).base64EncodedString())
+        XCTAssertEqual(try database.fetchFile(id: fileRecordID)?.sha256, actualHex)
+    }
+
+    func testUploadFileMultipartAbortsWhenFileChangesDuringUpload() async throws {
+        let database = try makeDatabaseService()
+        let workingDirectory = try makeTemporaryDirectory(prefix: "IceVaultTests-GlacierChangedDuringUpload")
+        defer { try? FileManager.default.removeItem(at: workingDirectory) }
+
+        let fileURL = workingDirectory.appendingPathComponent("payload.bin")
+        let fileData = Data("original-payload".utf8)
+        try fileData.write(to: fileURL)
+        let modifiedAt = Date(timeIntervalSince1970: 1_700_002_000)
+        try FileManager.default.setAttributes([.modificationDate: modifiedAt], ofItemAtPath: fileURL.path)
+
+        var fileRecord = FileRecord(
+            sourcePath: workingDirectory.path,
+            relativePath: "payload.bin",
+            fileSize: Int64(fileData.count),
+            modifiedAt: modifiedAt,
+            sha256: "sha-original",
+            glacierKey: "",
+            uploadedAt: nil,
+            storageClass: FileRecord.deepArchiveStorageClass
         )
+        try database.insertFile(&fileRecord)
+        let fileRecordID = try XCTUnwrap(fileRecord.id)
+
+        let s3 = MockGlacierS3Client()
+        s3.createMultipartUploadOutput = CreateMultipartUploadOutput(uploadId: "changing-upload-id")
+        s3.onUploadPart = {
+            // Someone saves the file while its parts are being uploaded.
+            try? FileManager.default.setAttributes(
+                [.modificationDate: modifiedAt.addingTimeInterval(60)],
+                ofItemAtPath: fileURL.path
+            )
+        }
+
+        let client = GlacierClient(
+            s3Client: s3,
+            fileManager: .default,
+            database: database,
+            multipartThreshold: 1
+        )
+
+        do {
+            _ = try await client.uploadFile(
+                localPath: fileURL.path,
+                bucket: "test-bucket",
+                key: "payload.bin",
+                fileRecordId: fileRecordID
+            )
+            XCTFail("Expected the upload to stop because the file changed")
+        } catch GlacierClientError.fileChangedDuringUpload(_) {
+            // expected
+        }
+
+        XCTAssertTrue(s3.completeMultipartUploadInputs.isEmpty, "A changed file must not be completed under the old hash")
+        XCTAssertEqual(s3.abortMultipartUploadInputs.first?.uploadId, "changing-upload-id")
+        XCTAssertTrue(try database.pendingMultipartUploads().isEmpty)
+        XCTAssertEqual(try database.fetchFile(id: fileRecordID)?.sha256, "", "The retry must hash the new contents")
     }
 
     func testUploadFileValidationRejectsInvalidKeyStorageClassAndMissingFile() async throws {

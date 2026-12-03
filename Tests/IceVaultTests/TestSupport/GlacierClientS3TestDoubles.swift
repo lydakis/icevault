@@ -28,6 +28,8 @@ final class MockGlacierS3Client: GlacierS3Client {
     var putObjectError: Error?
     var headObjectError: Error?
     var headBucketError: Error?
+    /// Runs after each part is recorded, e.g. to change the local file mid-upload.
+    var onUploadPart: (() -> Void)?
 
     func createMultipartUpload(input: CreateMultipartUploadInput) async throws -> CreateMultipartUploadOutput {
         createMultipartUploadInputs.append(input)
@@ -39,6 +41,7 @@ final class MockGlacierS3Client: GlacierS3Client {
 
     func uploadPart(input: UploadPartInput) async throws -> UploadPartOutput {
         uploadPartInputs.append(input)
+        onUploadPart?()
         if let uploadPartError {
             throw uploadPartError
         }
