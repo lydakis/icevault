@@ -95,26 +95,42 @@ aws_cli() {
 }
 export -f aws_cli
 
-# Prints "<key><TAB><storage class>" for every current object under the prefix.
-list_objects() {
-  aws_cli s3api list-objects-v2 \
+OBJECTS_FILE=""
+cleanup() {
+  [[ -n "${OBJECTS_FILE}" ]] && rm -f "${OBJECTS_FILE}"
+}
+trap cleanup EXIT
+
+# Lists "<key><TAB><storage class>" for every current object under the prefix into OBJECTS_FILE.
+# Runs in the main shell so a failed or partial listing stops the script instead of
+# letting request/verify report success for an incomplete set of files.
+load_objects() {
+  OBJECTS_FILE=$(mktemp)
+  local listing
+  if ! listing=$(aws_cli s3api list-objects-v2 \
     --bucket "${BUCKET}" \
     --prefix "${LIST_PREFIX}" \
     --query 'Contents[].[Key,StorageClass]' \
-    --output text | grep -v '^None$' || true
+    --output text); then
+    die "Listing s3://${BUCKET}/${LIST_PREFIX} failed; nothing was restored or verified."
+  fi
+  if [[ -n "${listing}" && "${listing}" != "None" ]]; then
+    printf '%s\n' "${listing}" > "${OBJECTS_FILE}"
+  fi
 }
 
-# Prints archived keys (one per line, NUL-terminated) for xargs.
+# Prints archived keys (NUL-terminated) for xargs.
 archived_keys() {
-  list_objects | awk -F '\t' '$2 == "DEEP_ARCHIVE" || $2 == "GLACIER" { print $1 }' | tr '\n' '\0'
+  awk -F '\t' '$2 == "DEEP_ARCHIVE" || $2 == "GLACIER" { print $1 }' "${OBJECTS_FILE}" | tr '\n' '\0'
 }
 
 all_keys() {
-  list_objects | awk -F '\t' '{ print $1 }' | tr '\n' '\0'
+  awk -F '\t' '{ print $1 }' "${OBJECTS_FILE}" | tr '\n' '\0'
 }
 
 restore_one() {
   local key="$1" output
+  [[ -n "${key}" ]] || return 0  # GNU xargs runs once even with no input
   if output=$(aws_cli s3api restore-object \
     --bucket "${BUCKET}" \
     --key "${key}" \
@@ -130,6 +146,7 @@ export -f restore_one
 
 status_one() {
   local key="$1" restore
+  [[ -n "${key}" ]] || return 0  # GNU xargs runs once even with no input
   restore=$(aws_cli s3api head-object --bucket "${BUCKET}" --key "${key}" --query Restore --output text 2>&1) || {
     echo "ERROR	${key}	$(tr '\n' ' ' <<<"${restore}")"
     return 0
@@ -144,13 +161,18 @@ export -f status_one
 
 verify_one() {
   local key="$1" expected actual local_path
+  [[ -n "${key}" ]] || return 0  # GNU xargs runs once even with no input
   local_path="${DEST}/${key}"
   if [[ ! -f "${local_path}" ]]; then
     echo "MISSING	${key}"
     return 0
   fi
-  expected=$(aws_cli s3api head-object --bucket "${BUCKET}" --key "${key}" \
-    --query "Metadata.\"${SHA256_METADATA_KEY}\"" --output text 2>/dev/null || echo "None")
+  # A failed lookup (expired login, access denied, network) is an ERROR, not a missing hash.
+  if ! expected=$(aws_cli s3api head-object --bucket "${BUCKET}" --key "${key}" \
+    --query "Metadata.\"${SHA256_METADATA_KEY}\"" --output text 2>&1); then
+    echo "ERROR	${key}	$(tr '\n' ' ' <<<"${expected}")"
+    return 0
+  fi
   if [[ -z "${expected}" || "${expected}" == "None" ]]; then
     echo "NO_HASH	${key}"
     return 0
@@ -167,7 +189,7 @@ export -f verify_one
 # Runs a worker for every key and prints a summary of the result codes.
 run_for_keys() {
   local worker="$1" results
-  results=$(xargs -0 -n 1 -P "${PARALLEL}" bash -c "${worker} \"\$0\"")
+  results=$(xargs -0 -n 1 -P "${PARALLEL}" bash -c "${worker} \"\$1\"" _)
   if [[ -z "${results}" ]]; then
     echo "No matching files found under s3://${BUCKET}/${LIST_PREFIX}"
     return 1
@@ -182,6 +204,12 @@ run_for_keys() {
     return 2
   fi
 }
+
+case "${COMMAND}" in
+  request|status|verify)
+    load_objects
+    ;;
+esac
 
 case "${COMMAND}" in
   request)
