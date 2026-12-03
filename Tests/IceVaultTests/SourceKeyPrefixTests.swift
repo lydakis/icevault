@@ -374,6 +374,55 @@ final class SourceKeyPrefixTests: XCTestCase {
         XCTAssertFalse(try database.hasSourceUsedBucket(sourceRoot.path, bucket: "bucket"))
     }
 
+    func testFolderReservedByAFailedFirstRunIsCheckedAgainOnRetry() async throws {
+        let parent = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: parent) }
+        let sourceRoot = parent.appendingPathComponent("Documents", isDirectory: true)
+        try FileManager.default.createDirectory(at: sourceRoot, withIntermediateDirectories: true)
+        try Data("report".utf8).write(to: sourceRoot.appendingPathComponent("report.pdf"))
+
+        let database = try makeDatabaseService()
+        // A first run reserved the folder in this bucket, then failed before uploading anything.
+        XCTAssertEqual(
+            try database.assignSourceKeyPrefix(for: sourceRoot.path, bucket: "bucket", layout: .perSourceFolder, computerName: "Test Mac"),
+            "Test-Mac/Documents"
+        )
+        XCTAssertFalse(try database.hasSourceUploadedToBucket(sourceRoot.path, bucket: "bucket"))
+
+        // Meanwhile another Mac stored files under that folder.
+        let mockS3 = MockBackupEngineS3Client()
+        let s3 = PrefixOccupiedS3Client(inner: mockS3, occupiedPrefixes: ["Test-Mac/Documents/"])
+
+        do {
+            try await runBackup(sourceRoot: sourceRoot, database: database, s3: s3)
+            XCTFail("Expected the retry to refuse a folder another Mac now uses")
+        } catch BackupEngineError.bucketFolderTaken(let prefix, let bucket) {
+            XCTAssertEqual(prefix, "Test-Mac/Documents")
+            XCTAssertEqual(bucket, "bucket")
+        }
+        XCTAssertTrue(mockS3.putObjectInputs.isEmpty)
+    }
+
+    func testFolderIsNotRecheckedOnceTheSourceHasUploadedIntoIt() async throws {
+        let parent = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: parent) }
+        let sourceRoot = parent.appendingPathComponent("Documents", isDirectory: true)
+        try FileManager.default.createDirectory(at: sourceRoot, withIntermediateDirectories: true)
+        try Data("report".utf8).write(to: sourceRoot.appendingPathComponent("report.pdf"))
+
+        let database = try makeDatabaseService()
+        try await runBackup(sourceRoot: sourceRoot, database: database, s3: MockBackupEngineS3Client())
+        XCTAssertTrue(try database.hasSourceUploadedToBucket(sourceRoot.path, bucket: "bucket"))
+
+        // The folder now holds this source's own objects, which must not read as another Mac's.
+        try Data("notes".utf8).write(to: sourceRoot.appendingPathComponent("notes.txt"))
+        let mockS3 = MockBackupEngineS3Client()
+        let s3 = PrefixOccupiedS3Client(inner: mockS3, occupiedPrefixes: ["Test-Mac/Documents/"])
+        try await runBackup(sourceRoot: sourceRoot, database: database, s3: s3)
+
+        XCTAssertTrue(mockS3.putObjectInputs.compactMap(\.key).contains("Test-Mac/Documents/notes.txt"))
+    }
+
     func testTopLevelSourceAuditDoesNotReuploadIntoAnotherSourcesFolder() async throws {
         let sourceRoot = try makeTempDirectory()
         defer { try? FileManager.default.removeItem(at: sourceRoot) }

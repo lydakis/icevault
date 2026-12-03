@@ -807,10 +807,10 @@ final class BackupEngine: @unchecked Sendable {
         let name = computerName()
         var rejected: Set<String> = []
         if let existing = try database.sourceKeyPrefix(for: sourceRoot) {
-            // The folder was chosen for another bucket. Before using it in a new bucket, make sure nothing else
-            // (another Mac, for example) already stores files there.
+            // Until this source has uploaded into its folder in this bucket (a new bucket, or an earlier run that
+            // failed before uploading anything), make sure nothing else (another Mac, for example) stores files there.
             if !existing.isEmpty,
-               try !database.hasSourceUsedBucket(sourceRoot, bucket: bucket),
+               try !database.hasSourceUploadedToBucket(sourceRoot, bucket: bucket),
                try await glacierClient.hasObjects(underPrefix: existing, bucket: bucket) {
                 throw BackupEngineError.bucketFolderTaken(prefix: existing, bucket: bucket)
             }
@@ -1376,7 +1376,11 @@ final class BackupEngine: @unchecked Sendable {
                 onSuccess: { completedPlan in
                     do {
                         // Persist each completion immediately so interrupted runs remain resume-safe.
-                        try database.markUploaded(id: completedPlan.recordID, glacierKey: completedPlan.objectKey)
+                        try database.markUploaded(
+                            id: completedPlan.recordID,
+                            glacierKey: completedPlan.objectKey,
+                            bucket: bucket
+                        )
 
                         let snapshot = await progressTracker.markCompleted(recordID: completedPlan.recordID)
                         let uploadBytesPerSecond = await throughputTracker.markCompleted(recordID: completedPlan.recordID)
