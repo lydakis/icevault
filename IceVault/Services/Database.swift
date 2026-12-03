@@ -503,6 +503,109 @@ final class DatabaseService: @unchecked Sendable {
         }
     }
 
+    // MARK: - Per-source key prefixes
+
+    /// The bucket prefix assigned to a source folder, or nil if it hasn't been backed up since prefixes existed.
+    /// An empty string means the source uses the original layout at the top level of the bucket.
+    func sourceKeyPrefix(for sourceRoot: String) throws -> String? {
+        try dbQueue.read { db in
+            try String.fetchOne(
+                db,
+                sql: "SELECT keyPrefix FROM \(Self.sourceKeyPrefixTableName) WHERE sourcePath = ?",
+                arguments: [sourceRoot]
+            )
+        }
+    }
+
+    /// Returns the bucket prefix for a source folder, choosing and storing one the first time it is asked.
+    ///
+    /// A source that already has files uploaded under the original layout keeps the empty prefix, so its
+    /// existing objects stay where they are. Otherwise the prefix is `<computer>/<folder>`, with `-2`, `-3`, ...
+    /// added to the folder name if that would overlap a prefix or uploaded key that is already in use.
+    func assignSourceKeyPrefix(
+        for sourceRoot: String,
+        layout: SourceKeyPrefix.NewSourceLayout,
+        computerName: String
+    ) throws -> String {
+        try dbQueue.write { db in
+            if let existing = try String.fetchOne(
+                db,
+                sql: "SELECT keyPrefix FROM \(Self.sourceKeyPrefixTableName) WHERE sourcePath = ?",
+                arguments: [sourceRoot]
+            ) {
+                return existing
+            }
+
+            let hasLegacyUploads = try Bool.fetchOne(
+                db,
+                sql: """
+                SELECT EXISTS(
+                    SELECT 1 FROM \(FileRecord.databaseTableName)
+                    WHERE sourcePath = ? AND (uploadedAt IS NOT NULL OR glacierKey != '')
+                )
+                """,
+                arguments: [sourceRoot]
+            ) ?? false
+
+            let prefix: String
+            if hasLegacyUploads || layout == .bucketRoot {
+                prefix = ""
+            } else {
+                var attempt = 1
+                var candidate = SourceKeyPrefix.candidate(sourceRoot: sourceRoot, computerName: computerName, attempt: attempt)
+                while try Self.isKeyPrefixInUse(candidate, excludingSource: sourceRoot, db: db) {
+                    attempt += 1
+                    candidate = SourceKeyPrefix.candidate(sourceRoot: sourceRoot, computerName: computerName, attempt: attempt)
+                }
+                prefix = candidate
+            }
+
+            try db.execute(
+                sql: """
+                INSERT INTO \(Self.sourceKeyPrefixTableName) (sourcePath, keyPrefix, assignedAt)
+                VALUES (?, ?, ?)
+                """,
+                arguments: [sourceRoot, prefix, Date()]
+            )
+            return prefix
+        }
+    }
+
+    private static let sourceKeyPrefixTableName = "sourceKeyPrefixes"
+
+    /// True if `candidate` equals or nests with another source's prefix, or if any uploaded key of another
+    /// source already lives under `candidate/`.
+    private static func isKeyPrefixInUse(_ candidate: String, excludingSource sourceRoot: String, db: Database) throws -> Bool {
+        let folderStart = candidate + "/"
+        // "0" sorts right after "/", so [candidate/, candidate0) is every key that starts with "candidate/".
+        let folderEnd = candidate + "0"
+        let prefixClash = try Bool.fetchOne(
+            db,
+            sql: """
+            SELECT EXISTS(
+                SELECT 1 FROM \(sourceKeyPrefixTableName)
+                WHERE sourcePath != ? AND keyPrefix != ''
+                  AND (keyPrefix = ? OR (keyPrefix >= ? AND keyPrefix < ?) OR (? >= keyPrefix || '/' AND ? < keyPrefix || '0'))
+            )
+            """,
+            arguments: [sourceRoot, candidate, folderStart, folderEnd, candidate, candidate]
+        ) ?? false
+        if prefixClash {
+            return true
+        }
+        return try Bool.fetchOne(
+            db,
+            sql: """
+            SELECT EXISTS(
+                SELECT 1 FROM \(FileRecord.databaseTableName)
+                WHERE sourcePath != ? AND glacierKey != ''
+                  AND (glacierKey = ? OR (glacierKey >= ? AND glacierKey < ?))
+            )
+            """,
+            arguments: [sourceRoot, candidate, folderStart, folderEnd]
+        ) ?? false
+    }
+
     private static func defaultDatabaseURL() throws -> URL {
         let fileManager = FileManager.default
         let appSupportURL = try fileManager.url(
@@ -609,6 +712,14 @@ final class DatabaseService: @unchecked Sendable {
         migrator.registerMigration("addFileRecordRemoteVerifiedBucket") { db in
             try db.alter(table: FileRecord.databaseTableName) { table in
                 table.add(column: "remoteVerifiedBucket", .text)
+            }
+        }
+
+        migrator.registerMigration("createSourceKeyPrefixes") { db in
+            try db.create(table: DatabaseService.sourceKeyPrefixTableName) { table in
+                table.primaryKey("sourcePath", .text)
+                table.column("keyPrefix", .text).notNull()
+                table.column("assignedAt", .datetime).notNull()
             }
         }
 

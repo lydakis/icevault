@@ -1,0 +1,252 @@
+import Foundation
+import XCTest
+@testable import IceVault
+
+final class SourceKeyPrefixTests: XCTestCase {
+    // MARK: - Naming
+
+    func testSanitizedComponentKeepsLettersDigitsAndReplacesEverythingElse() {
+        XCTAssertEqual(SourceKeyPrefix.sanitizedComponent("Sam's MacBook Pro", fallback: "Mac"), "Sam-s-MacBook-Pro")
+        XCTAssertEqual(SourceKeyPrefix.sanitizedComponent("Φωτογραφίες 2025", fallback: "Source"), "Φωτογραφίες-2025")
+        XCTAssertEqual(SourceKeyPrefix.sanitizedComponent("a/b\\c", fallback: "Source"), "a-b-c")
+        XCTAssertEqual(SourceKeyPrefix.sanitizedComponent("  --  ", fallback: "Source"), "Source")
+        XCTAssertEqual(SourceKeyPrefix.sanitizedComponent("..", fallback: "Source"), "Source")
+        XCTAssertEqual(SourceKeyPrefix.sanitizedComponent("file_name.v2", fallback: "Source"), "file_name.v2")
+    }
+
+    func testCandidateUsesComputerAndFolderNames() {
+        XCTAssertEqual(
+            SourceKeyPrefix.candidate(sourceRoot: "/Users/sam/Documents", computerName: "Sam's Mac", attempt: 1),
+            "Sam-s-Mac/Documents"
+        )
+        XCTAssertEqual(
+            SourceKeyPrefix.candidate(sourceRoot: "/Users/sam/Documents/", computerName: "Sam's Mac", attempt: 3),
+            "Sam-s-Mac/Documents-3"
+        )
+        XCTAssertEqual(
+            SourceKeyPrefix.candidate(sourceRoot: "/", computerName: "", attempt: 1),
+            "Mac/Source"
+        )
+    }
+
+    func testObjectKeyJoinsPrefixAndRelativePath() {
+        XCTAssertEqual(SourceKeyPrefix.objectKey(prefix: "", relativePath: "/a/b.txt"), "a/b.txt")
+        XCTAssertEqual(SourceKeyPrefix.objectKey(prefix: "Mac/Docs", relativePath: "a/b.txt"), "Mac/Docs/a/b.txt")
+        XCTAssertEqual(SourceKeyPrefix.objectKey(prefix: "Mac/Docs/", relativePath: "a\\b.txt"), "Mac/Docs/a/b.txt")
+    }
+
+    // MARK: - Assignment
+
+    func testNewSourceGetsComputerAndFolderPrefixThatStaysStable() throws {
+        let database = try makeDatabaseService()
+
+        let first = try database.assignSourceKeyPrefix(
+            for: "/Users/sam/Documents",
+            layout: .perSourceFolder,
+            computerName: "Sam's Mac"
+        )
+        XCTAssertEqual(first, "Sam-s-Mac/Documents")
+
+        // A renamed Mac keeps the prefix it already had.
+        let second = try database.assignSourceKeyPrefix(
+            for: "/Users/sam/Documents",
+            layout: .perSourceFolder,
+            computerName: "Renamed Mac"
+        )
+        XCTAssertEqual(second, "Sam-s-Mac/Documents")
+        XCTAssertEqual(try database.sourceKeyPrefix(for: "/Users/sam/Documents"), "Sam-s-Mac/Documents")
+    }
+
+    func testSourcesWithSameFolderNameGetDistinctPrefixes() throws {
+        let database = try makeDatabaseService()
+
+        let internal = try database.assignSourceKeyPrefix(
+            for: "/Users/sam/Photos",
+            layout: .perSourceFolder,
+            computerName: "Mac"
+        )
+        let external = try database.assignSourceKeyPrefix(
+            for: "/Volumes/Backup/Photos",
+            layout: .perSourceFolder,
+            computerName: "Mac"
+        )
+        let third = try database.assignSourceKeyPrefix(
+            for: "/Volumes/Other/Photos",
+            layout: .perSourceFolder,
+            computerName: "Mac"
+        )
+
+        XCTAssertEqual(internal, "Mac/Photos")
+        XCTAssertEqual(external, "Mac/Photos-2")
+        XCTAssertEqual(third, "Mac/Photos-3")
+    }
+
+    func testSourceWithUploadsFromBeforePrefixesKeepsBucketRootLayout() throws {
+        let database = try makeDatabaseService()
+        var legacy = FileRecord(
+            sourcePath: "/Users/sam",
+            relativePath: "Documents/taxes.pdf",
+            fileSize: 3,
+            modifiedAt: Date(timeIntervalSince1970: 1_700_000_000),
+            sha256: "abc",
+            glacierKey: "Documents/taxes.pdf",
+            uploadedAt: Date(),
+            storageClass: FileRecord.deepArchiveStorageClass
+        )
+        try database.insertFile(&legacy)
+
+        let prefix = try database.assignSourceKeyPrefix(
+            for: "/Users/sam",
+            layout: .perSourceFolder,
+            computerName: "Mac"
+        )
+
+        XCTAssertEqual(prefix, "")
+    }
+
+    func testNewPrefixAvoidsKeysAlreadyUploadedAtBucketRoot() throws {
+        let database = try makeDatabaseService()
+        // An older source that was backed up at the top level happens to contain a folder "Mac/Documents".
+        var legacy = FileRecord(
+            sourcePath: "/Users/sam",
+            relativePath: "Mac/Documents/notes.txt",
+            fileSize: 3,
+            modifiedAt: Date(timeIntervalSince1970: 1_700_000_000),
+            sha256: "abc",
+            glacierKey: "Mac/Documents/notes.txt",
+            uploadedAt: Date(),
+            storageClass: FileRecord.deepArchiveStorageClass
+        )
+        try database.insertFile(&legacy)
+
+        let prefix = try database.assignSourceKeyPrefix(
+            for: "/Volumes/External/Documents",
+            layout: .perSourceFolder,
+            computerName: "Mac"
+        )
+
+        XCTAssertEqual(prefix, "Mac/Documents-2")
+    }
+
+    func testBucketRootLayoutAssignsEmptyPrefix() throws {
+        let database = try makeDatabaseService()
+
+        let prefix = try database.assignSourceKeyPrefix(
+            for: "/Users/sam/Documents",
+            layout: .bucketRoot,
+            computerName: "Mac"
+        )
+
+        XCTAssertEqual(prefix, "")
+    }
+
+    // MARK: - Backups
+
+    func testBackupUploadsNewSourceUnderItsPrefix() async throws {
+        let parent = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: parent) }
+        let sourceRoot = parent.appendingPathComponent("My Documents", isDirectory: true)
+        let fileURL = sourceRoot.appendingPathComponent("nested/file.txt")
+        try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("hello".utf8).write(to: fileURL)
+
+        let database = try makeDatabaseService()
+        let mockS3 = MockBackupEngineS3Client()
+
+        try await runBackup(sourceRoot: sourceRoot, database: database, s3: mockS3)
+
+        XCTAssertEqual(mockS3.putObjectInputs.compactMap(\.key), ["Test-Mac/My-Documents/nested/file.txt"])
+        XCTAssertEqual(try database.allFiles().first?.glacierKey, "Test-Mac/My-Documents/nested/file.txt")
+    }
+
+    func testBackupsOfTwoSourcesWithSameFolderNameDoNotOverwriteEachOther() async throws {
+        let parent = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: parent) }
+        let firstSource = parent.appendingPathComponent("a/Photos", isDirectory: true)
+        let secondSource = parent.appendingPathComponent("b/Photos", isDirectory: true)
+        for source in [firstSource, secondSource] {
+            try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+            try Data(source.path.utf8).write(to: source.appendingPathComponent("same-name.jpg"))
+        }
+
+        let database = try makeDatabaseService()
+        let mockS3 = MockBackupEngineS3Client()
+
+        try await runBackup(sourceRoot: firstSource, database: database, s3: mockS3)
+        try await runBackup(sourceRoot: secondSource, database: database, s3: mockS3)
+
+        XCTAssertEqual(
+            mockS3.putObjectInputs.compactMap(\.key),
+            ["Test-Mac/Photos/same-name.jpg", "Test-Mac/Photos-2/same-name.jpg"]
+        )
+    }
+
+    func testNewFilesInSourceBackedUpBeforePrefixesStayAtBucketRoot() async throws {
+        let sourceRoot = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: sourceRoot) }
+        try Data("unchanged".utf8).write(to: sourceRoot.appendingPathComponent("old.txt"))
+        try Data("brand new".utf8).write(to: sourceRoot.appendingPathComponent("new.txt"))
+
+        let database = try makeDatabaseService()
+        // The source was uploaded by an older IceVault, which stored keys relative to the bucket root.
+        var legacy = FileRecord(
+            sourcePath: sourceRoot.path,
+            relativePath: "gone.txt",
+            fileSize: 1,
+            modifiedAt: Date(timeIntervalSince1970: 1_700_000_000),
+            sha256: "abc",
+            glacierKey: "gone.txt",
+            uploadedAt: Date(),
+            storageClass: FileRecord.deepArchiveStorageClass
+        )
+        try database.insertFile(&legacy)
+
+        let mockS3 = MockBackupEngineS3Client()
+        try await runBackup(sourceRoot: sourceRoot, database: database, s3: mockS3)
+
+        XCTAssertEqual(Set(mockS3.putObjectInputs.compactMap(\.key)), ["old.txt", "new.txt"])
+        XCTAssertEqual(try database.sourceKeyPrefix(for: sourceRoot.path), "")
+    }
+
+    // MARK: - Helpers
+
+    private func runBackup(sourceRoot: URL, database: DatabaseService, s3: MockBackupEngineS3Client) async throws {
+        let backupEngine = BackupEngine(
+            computerName: { "Test Mac" },
+            scanner: FileScanner(),
+            fileManager: .default,
+            database: database,
+            glacierClientFactory: { _, _, _, _, db in
+                GlacierClient(s3Client: s3, database: db)
+            }
+        )
+        let settings = AppState.Settings(
+            awsAccessKey: "access",
+            awsSecretKey: "secret",
+            awsRegion: "us-east-1",
+            bucket: "bucket",
+            sourcePath: sourceRoot.path
+        )
+        let job = await MainActor.run {
+            BackupJob(sourceRoot: sourceRoot.path, bucket: "bucket")
+        }
+
+        try await backupEngine.run(job: job, settings: settings)
+
+        await MainActor.run {
+            XCTAssertEqual(job.status, .completed)
+        }
+    }
+
+    private func makeTempDirectory() throws -> URL {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("IceVaultTests-Prefix-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        return directory
+    }
+
+    private func makeDatabaseService() throws -> DatabaseService {
+        let directory = try makeTempDirectory()
+        return try DatabaseService(databaseURL: directory.appendingPathComponent("icevault.sqlite"))
+    }
+}

@@ -10,11 +10,15 @@
 # Needs the AWS CLI v2 and credentials that allow s3:ListBucket, s3:GetObject and s3:RestoreObject.
 # The IceVault backup key normally does NOT have s3:RestoreObject; use an admin login (--profile).
 #
+# Each backed-up folder lives under its own "<Mac name>/<folder name>/" path in the bucket (folders backed up by
+# IceVault versions before that stay at the top level). IceVault Settings shows the path; so does
+# "aws s3 ls s3://<bucket>/".
+#
 # Examples:
-#   scripts/restore.sh request  --bucket my-backups --prefix "Documents/Taxes" --profile admin
-#   scripts/restore.sh status   --bucket my-backups --prefix "Documents/Taxes" --profile admin
-#   scripts/restore.sh download --bucket my-backups --prefix "Documents/Taxes" --dest ~/Restored --profile admin
-#   scripts/restore.sh verify   --bucket my-backups --prefix "Documents/Taxes" --dest ~/Restored --profile admin
+#   scripts/restore.sh request  --bucket my-backups --prefix "Sams-Mac/sam/Documents/Taxes" --profile admin
+#   scripts/restore.sh status   --bucket my-backups --prefix "Sams-Mac/sam/Documents/Taxes" --profile admin
+#   scripts/restore.sh download --bucket my-backups --prefix "Sams-Mac/sam/Documents/Taxes" --dest ~/Restored --profile admin
+#   scripts/restore.sh verify   --bucket my-backups --prefix "Sams-Mac/sam/Documents/Taxes" --dest ~/Restored --profile admin
 #
 # See docs/RESTORE.md for the full guide, costs and how to restore an older version of a file.
 
@@ -28,7 +32,8 @@ Usage: scripts/restore.sh <request|status|download|verify> --bucket <name> [opti
 
 Options:
   --bucket <name>     S3 bucket IceVault backs up to (required)
-  --prefix <path>     Only files under this path, relative to the backed-up folder (default: everything)
+  --prefix <path>     Only files under this path in the bucket, e.g. "Sams-Mac/sam/Documents"
+                      (default: everything in the bucket)
   --dest <dir>        Local folder to download into (download and verify)
   --tier <tier>       Bulk (default, cheapest, up to 48h) or Standard (up to 12h)
   --days <n>          Days the restored copies stay readable (default: 7)

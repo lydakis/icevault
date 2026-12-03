@@ -123,6 +123,7 @@ final class AppStateTests: XCTestCase {
         let mockS3 = MockAppStateS3Client()
 
         let backupEngine = BackupEngine(
+            newSourceLayout: .bucketRoot,
             scanner: FileScanner(),
             fileManager: .default,
             database: database,
@@ -230,6 +231,7 @@ final class AppStateTests: XCTestCase {
         let appState = AppState(
             userDefaults: userDefaults,
             backupEngine: BackupEngine(
+                newSourceLayout: .bucketRoot,
                 scanner: FileScanner(),
                 fileManager: .default,
                 database: try? DatabaseService(
@@ -415,6 +417,7 @@ final class AppStateTests: XCTestCase {
         try database.insertFile(&pendingRecord)
 
         let backupEngine = BackupEngine(
+            newSourceLayout: .bucketRoot,
             scanner: FileScanner(),
             fileManager: .default,
             database: database
@@ -907,6 +910,7 @@ final class AppStateTests: XCTestCase {
         let appState = AppState(
             userDefaults: userDefaults,
             backupEngine: BackupEngine(
+                newSourceLayout: .bucketRoot,
                 scanner: FileScanner(),
                 fileManager: .default,
                 database: try? DatabaseService(
@@ -1111,6 +1115,7 @@ final class AppStateTests: XCTestCase {
                     .appendingPathComponent("icevault-\(UUID().uuidString).sqlite")
             ))
         let backupEngine = BackupEngine(
+            newSourceLayout: .bucketRoot,
             scanner: FileScanner(),
             fileManager: .default,
             database: resolvedDatabaseService
@@ -1377,6 +1382,7 @@ extension AppStateTests {
         let appState = AppState(
             userDefaults: userDefaults,
             backupEngine: BackupEngine(
+                newSourceLayout: .bucketRoot,
                 scanner: FileScanner(),
                 fileManager: .default,
                 database: nil,
@@ -1437,6 +1443,7 @@ extension AppStateTests {
         let database = try DatabaseService(databaseURL: databaseDirectory.appendingPathComponent("icevault.sqlite"))
         let mockS3 = MockAppStateS3Client()
         let backupEngine = BackupEngine(
+            newSourceLayout: .bucketRoot,
             scanner: FileScanner(),
             fileManager: .default,
             database: database,

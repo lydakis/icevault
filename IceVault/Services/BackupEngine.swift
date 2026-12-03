@@ -10,6 +10,7 @@ enum BackupEngineError: LocalizedError {
     case sourceUnreadable(path: String, reason: String)
     case bucketVersioningNotEnabled(bucket: String, state: BucketVersioningState)
     case anotherBackupRunning
+    case missingSourceKeyPrefix(String)
 
     var errorDescription: String? {
         switch self {
@@ -27,6 +28,8 @@ enum BackupEngineError: LocalizedError {
             return "Backup finished scanning, but \(normalizedPendingCount) file(s) remain pending after upload failures. First error: \(firstErrorDescription)"
         case .anotherBackupRunning:
             return "Another IceVault backup is already running, so this one was skipped."
+        case .missingSourceKeyPrefix(let sourceRoot):
+            return "IceVault has no bucket folder recorded for \(sourceRoot). Run the backup again."
         case .sourceUnreadable(let path, let reason):
             return "IceVault can't read the source folder \(path) (\(reason)). Give IceVault Full Disk Access in System Settings > Privacy & Security, then run the backup again."
         case .bucketVersioningNotEnabled(let bucket, let state):
@@ -452,8 +455,16 @@ final class BackupEngine: @unchecked Sendable {
     private let fileManager: FileManager
     private let databaseState: DatabaseState
     private let glacierClientFactory: GlacierClientFactory
+    private let newSourceLayout: SourceKeyPrefix.NewSourceLayout
+    private let computerName: @Sendable () -> String
 
+    /// - Parameters:
+    ///   - newSourceLayout: Where to put a source folder that has no bucket prefix yet. Folders backed up before
+    ///     prefixes existed always keep the top-level layout; see `SourceKeyPrefix`.
+    ///   - computerName: The Mac's name, used in new sources' bucket prefixes.
     init(
+        newSourceLayout: SourceKeyPrefix.NewSourceLayout = .perSourceFolder,
+        computerName: @escaping @Sendable () -> String = { SourceKeyPrefix.currentComputerName() },
         scanner: FileScanner = FileScanner(),
         fileManager: FileManager = .default,
         database: DatabaseService? = nil,
@@ -480,6 +491,8 @@ final class BackupEngine: @unchecked Sendable {
             }
         }
         self.glacierClientFactory = glacierClientFactory
+        self.newSourceLayout = newSourceLayout
+        self.computerName = computerName
     }
 
     var resolvedDatabaseService: DatabaseService? {
@@ -500,6 +513,12 @@ final class BackupEngine: @unchecked Sendable {
                 throw BackupEngineError.anotherBackupRunning
             }
             defer { runLock.release() }
+            // Chosen once per source folder and stored, so every later run uses the same bucket folder.
+            _ = try database.assignSourceKeyPrefix(
+                for: sourceRoot,
+                layout: newSourceLayout,
+                computerName: computerName()
+            )
             let glacierClient = try glacierClientFactory(
                 settings.awsAccessKey,
                 settings.awsSecretKey,
@@ -1137,6 +1156,7 @@ final class BackupEngine: @unchecked Sendable {
 
         var plans: [PendingUploadPlan] = []
         plans.reserveCapacity(orderedPendingFiles.count)
+        var keyPrefixCache: [String: String] = [:]
 
         for record in orderedPendingFiles {
             try Task.checkCancellation()
@@ -1152,9 +1172,7 @@ final class BackupEngine: @unchecked Sendable {
             ) else {
                 continue
             }
-            let objectKey = record.glacierKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                ? Self.objectKey(from: record.relativePath)
-                : record.glacierKey
+            let objectKey = try Self.objectKey(for: record, database: database, prefixCache: &keyPrefixCache)
             plans.append(
                 PendingUploadPlan(
                     recordID: recordID,
@@ -1341,14 +1359,13 @@ final class BackupEngine: @unchecked Sendable {
 
             lastRelativePath = uploadedFiles.last?.relativePath
 
-            let auditTargets = uploadedFiles.compactMap { record -> PendingUploadPlan? in
+            var keyPrefixCache: [String: String] = [:]
+            let auditTargets = try uploadedFiles.compactMap { record -> PendingUploadPlan? in
                 guard let recordID = record.id else {
                     return nil
                 }
                 let localFileURL = sourceRootURL.appendingPathComponent(record.relativePath)
-                let objectKey = record.glacierKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    ? Self.objectKey(from: record.relativePath)
-                    : record.glacierKey
+                let objectKey = try Self.objectKey(for: record, database: database, prefixCache: &keyPrefixCache)
                 return PendingUploadPlan(
                     recordID: recordID,
                     relativePath: record.relativePath,
@@ -1670,9 +1687,25 @@ final class BackupEngine: @unchecked Sendable {
         }
     }
 
-    private static func objectKey(from relativePath: String) -> String {
-        relativePath
-            .replacingOccurrences(of: "\\", with: "/")
-            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+    /// The key a file was uploaded to, or for a file not uploaded yet, the key under its source's bucket prefix.
+    private static func objectKey(
+        for record: FileRecord,
+        database: DatabaseService,
+        prefixCache: inout [String: String]
+    ) throws -> String {
+        if !record.glacierKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return record.glacierKey
+        }
+        let prefix: String
+        if let cached = prefixCache[record.sourcePath] {
+            prefix = cached
+        } else {
+            guard let stored = try database.sourceKeyPrefix(for: record.sourcePath) else {
+                throw BackupEngineError.missingSourceKeyPrefix(record.sourcePath)
+            }
+            prefixCache[record.sourcePath] = stored
+            prefix = stored
+        }
+        return SourceKeyPrefix.objectKey(prefix: prefix, relativePath: record.relativePath)
     }
 }
