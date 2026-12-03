@@ -1553,6 +1553,9 @@ final class BackupEngine: @unchecked Sendable {
                 .missingMultipartETag,
                 .incompleteFileRead:
             return false
+        case .fileChangedDuringUpload:
+            // Retried later in this run (or the next one) with a fresh hash.
+            return true
         }
     }
 
@@ -1575,6 +1578,8 @@ final class BackupEngine: @unchecked Sendable {
                 .missingMultipartETag,
                 .incompleteFileRead:
             return true
+        case .fileChangedDuringUpload:
+            return false
         }
     }
 

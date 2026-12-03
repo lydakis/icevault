@@ -55,6 +55,21 @@ final class DatabaseService: @unchecked Sendable {
         }
     }
 
+    /// Updates only the content fields of a record, so it can't overwrite a concurrent scan's other changes.
+    func updateFileContentState(id: Int64, fileSize: Int64, modifiedAt: Date, sha256: String) throws {
+        let normalizedSHA256 = sha256.trimmingCharacters(in: .whitespacesAndNewlines)
+        try dbQueue.write { db in
+            try db.execute(
+                sql: """
+                UPDATE \(FileRecord.databaseTableName)
+                SET fileSize = ?, modifiedAt = ?, sha256 = ?
+                WHERE id = ?
+                """,
+                arguments: [fileSize, modifiedAt, normalizedSHA256, id]
+            )
+        }
+    }
+
     func updateFileSHA256(id: Int64, sha256: String) throws {
         let normalizedSHA256 = sha256.trimmingCharacters(in: .whitespacesAndNewlines)
         try dbQueue.write { db in

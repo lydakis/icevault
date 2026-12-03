@@ -1,5 +1,6 @@
 import AWSS3
 import AWSSDKIdentity
+import CryptoKit
 import protocol ClientRuntime.HTTPError
 import Foundation
 import Smithy
@@ -78,6 +79,7 @@ enum GlacierClientError: LocalizedError {
     case missingMultipartUploadID
     case missingMultipartETag(partNumber: Int)
     case incompleteFileRead(expectedBytes: Int64, actualBytes: Int64)
+    case fileChangedDuringUpload(String)
     case s3OperationFailed(operation: String, underlying: Error)
 
     var errorDescription: String? {
@@ -102,6 +104,8 @@ enum GlacierClientError: LocalizedError {
             return "S3 did not return an ETag for uploaded part \(partNumber)."
         case .incompleteFileRead(let expectedBytes, let actualBytes):
             return "Read \(actualBytes) bytes but expected \(expectedBytes) bytes."
+        case .fileChangedDuringUpload(let path):
+            return "\(path) changed while it was being backed up. It will be uploaded again."
         case .s3OperationFailed(let operation, let underlying):
             return "S3 \(operation) failed: \(underlying.localizedDescription)"
         }
@@ -495,7 +499,8 @@ final class GlacierClient: @unchecked Sendable {
         let attributes = try fileManager.attributesOfItem(atPath: fileURL.path)
         let fileSize = (attributes[.size] as? NSNumber)?.int64Value ?? 0
         let fileModifiedAt = (attributes[.modificationDate] as? Date) ?? Date.distantPast
-        let fileSHA256 = multipartSHA256(fileRecordID: fileRecordId)
+        let fileRecord = storedFileRecord(id: fileRecordId)
+        let fileSHA256 = Self.normalizedSHA256(fileRecord?.sha256).isEmpty ? nil : Self.normalizedSHA256(fileRecord?.sha256)
         let multipartResumeToken = Self.multipartResumeToken(
             fileSize: fileSize,
             modifiedAt: fileModifiedAt,
@@ -504,6 +509,12 @@ final class GlacierClient: @unchecked Sendable {
         let resolvedStorageClass = try Self.resolveStorageClass(storageClass)
 
         if fileSize > multipartThreshold {
+            // The stored hash was computed earlier. If the size no longer matches, the file changed
+            // since then, and uploading it under the old hash would record the wrong checksum.
+            if let fileRecord, fileRecord.fileSize != fileSize {
+                markFileChanged(fileRecordID: fileRecordId, fileSize: fileSize, modifiedAt: fileModifiedAt)
+                throw GlacierClientError.fileChangedDuringUpload(fileURL.path)
+            }
             try await uploadMultipartFile(
                 fileURL: fileURL,
                 fileSize: fileSize,
@@ -513,6 +524,7 @@ final class GlacierClient: @unchecked Sendable {
                 fileRecordID: fileRecordId,
                 fileSHA256: fileSHA256,
                 resumeToken: multipartResumeToken,
+                modifiedAt: fileModifiedAt,
                 multipartPartConcurrency: multipartPartConcurrency,
                 onProgress: onProgress
             )
@@ -522,7 +534,9 @@ final class GlacierClient: @unchecked Sendable {
                 bucket: trimmedBucket,
                 key: normalizedKey,
                 storageClass: resolvedStorageClass,
-                fileSHA256: fileSHA256,
+                fileRecordID: fileRecordId,
+                storedSHA256: fileSHA256,
+                modifiedAt: fileModifiedAt,
                 onProgress: onProgress
             )
         }
@@ -647,14 +661,33 @@ final class GlacierClient: @unchecked Sendable {
         bucket: String,
         key: String,
         storageClass: S3ClientTypes.StorageClass,
-        fileSHA256: String?,
+        fileRecordID: Int64?,
+        storedSHA256: String?,
+        modifiedAt: Date,
         onProgress: ((Int64) async -> Void)?
     ) async throws {
         let data: Data
         do {
+            // If the file changes after this point, the bytes sent no longer match the checksum below
+            // and S3 rejects the upload, so it is retried instead of stored with the wrong hash.
             data = try Data(contentsOf: fileURL, options: .mappedIfSafe)
         } catch {
             throw GlacierClientError.unreadableFile(fileURL.path)
+        }
+
+        // Hash the bytes being uploaded, not the file as it was when it was scanned. S3 checks the
+        // body against this SHA-256 on arrival, and the same value goes into the object's metadata.
+        let digest = SHA256.hash(data: data)
+        let uploadedSHA256 = digest.map { String(format: "%02x", $0) }.joined()
+        if let fileRecordID, uploadedSHA256 != storedSHA256 {
+            // The file changed after it was hashed. Record what is actually being uploaded; the
+            // modification time from before the read makes the next scan pick up any later change.
+            refreshFileRecord(
+                fileRecordID: fileRecordID,
+                fileSize: Int64(data.count),
+                modifiedAt: modifiedAt,
+                sha256: uploadedSHA256
+            )
         }
 
         if let onProgress {
@@ -665,9 +698,10 @@ final class GlacierClient: @unchecked Sendable {
                 input: PutObjectInput(
                     body: .data(data),
                     bucket: bucket,
+                    checksumSHA256: Data(digest).base64EncodedString(),
                     contentLength: data.count,
                     key: key,
-                    metadata: Self.objectMetadata(sha256: fileSHA256),
+                    metadata: Self.objectMetadata(sha256: uploadedSHA256),
                     storageClass: storageClass
                 )
             )
@@ -686,6 +720,7 @@ final class GlacierClient: @unchecked Sendable {
         fileRecordID: Int64?,
         fileSHA256: String?,
         resumeToken: String,
+        modifiedAt: Date,
         multipartPartConcurrency: Int,
         onProgress: ((Int64) async -> Void)?
     ) async throws {
@@ -790,6 +825,29 @@ final class GlacierClient: @unchecked Sendable {
                 expectedBytes: fileSize,
                 actualBytes: uploadedBytes
             )
+        }
+
+        // Each part is checksummed in transit (the SDK sends a CRC32 that S3 verifies). The SHA-256 in
+        // the metadata was set when the upload started, so refuse to finish if the file changed since.
+        let currentAttributes = try? fileManager.attributesOfItem(atPath: fileURL.path)
+        let currentSize = (currentAttributes?[.size] as? NSNumber)?.int64Value
+        let currentModifiedAt = currentAttributes?[.modificationDate] as? Date
+        if currentSize != fileSize || currentModifiedAt != modifiedAt {
+            let changedUploadID = uploadState.uploadID
+            _ = try? await performS3Operation("abortMultipartUpload") {
+                try await s3Client.abortMultipartUpload(
+                    input: AbortMultipartUploadInput(bucket: bucket, key: key, uploadId: changedUploadID)
+                )
+            }
+            if let recordID = uploadState.record?.id {
+                _ = try? database?.deleteMultipartUpload(id: recordID)
+            }
+            markFileChanged(
+                fileRecordID: fileRecordID,
+                fileSize: currentSize ?? fileSize,
+                modifiedAt: currentModifiedAt ?? modifiedAt
+            )
+            throw GlacierClientError.fileChangedDuringUpload(fileURL.path)
         }
 
         let completedParts = uploadState.completedPartsByNumber
@@ -967,20 +1025,29 @@ final class GlacierClient: @unchecked Sendable {
         }
     }
 
-    private func multipartSHA256(fileRecordID: Int64?) -> String? {
+    private func storedFileRecord(id fileRecordID: Int64?) -> FileRecord? {
         guard let fileRecordID, let database else {
             return nil
         }
+        return try? database.fetchFile(id: fileRecordID)
+    }
 
-        do {
-            guard let fileRecord = try database.fetchFile(id: fileRecordID) else {
-                return nil
-            }
-            let normalizedHash = fileRecord.sha256.trimmingCharacters(in: .whitespacesAndNewlines)
-            return normalizedHash.isEmpty ? nil : normalizedHash
-        } catch {
-            return nil
+    /// Updates the stored size, modification time and hash to match what was actually uploaded.
+    private func refreshFileRecord(fileRecordID: Int64, fileSize: Int64, modifiedAt: Date, sha256: String) {
+        try? database?.updateFileContentState(
+            id: fileRecordID,
+            fileSize: fileSize,
+            modifiedAt: modifiedAt,
+            sha256: sha256
+        )
+    }
+
+    /// Clears the stored hash of a file that changed mid-backup, so the retry hashes the new contents.
+    private func markFileChanged(fileRecordID: Int64?, fileSize: Int64, modifiedAt: Date) {
+        guard let fileRecordID else {
+            return
         }
+        refreshFileRecord(fileRecordID: fileRecordID, fileSize: fileSize, modifiedAt: modifiedAt, sha256: "")
     }
 
     private func verifiedCompletedParts(
