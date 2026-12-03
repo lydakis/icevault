@@ -305,6 +305,31 @@ final class DailyReliabilityTests: XCTestCase {
         XCTAssertEqual(fixture.s3.headObjectInputs.count, headCountBefore + 2)
     }
 
+    func testRemoteAuditRechecksFilesVerifiedAgainstAnotherBucket() async throws {
+        let fixture = try await makeFixture(files: ["file.txt": "data"])
+        defer { fixture.cleanUp() }
+
+        try await fixture.engine.run(job: fixture.job, settings: fixture.settings)
+        let payload = Data("data".utf8)
+        let hash = SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined()
+        fixture.s3.headObjectOutputsByKey["file.txt"] = HeadObjectOutput(
+            contentLength: payload.count,
+            metadata: [GlacierClient.sha256MetadataKey: hash],
+            storageClass: .deepArchive
+        )
+        try await runAgain(fixture)
+        let headCountAfterAudit = fixture.s3.headObjectInputs.count
+
+        // Pretend the recent verification was made against a different bucket.
+        var record = try XCTUnwrap(fixture.database.allFiles().first)
+        XCTAssertNotNil(record.remoteVerifiedBucket)
+        record.remoteVerifiedBucket = "some-old-bucket"
+        try fixture.database.updateFile(record)
+
+        try await runAgain(fixture)
+        XCTAssertEqual(fixture.s3.headObjectInputs.count, headCountAfterAudit + 1)
+    }
+
     private func runAgain(_ fixture: Fixture) async throws {
         let job = await MainActor.run { [sourcePath = fixture.sourceRoot.path] in
             BackupJob(sourceRoot: sourcePath, bucket: "bucket")

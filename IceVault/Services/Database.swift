@@ -246,7 +246,8 @@ final class DatabaseService: @unchecked Sendable {
         afterRelativePath: String?,
         limit: Int,
         uploadedBefore: Date? = nil,
-        notVerifiedSince: Date? = nil
+        notVerifiedSince: Date? = nil,
+        verifiedInBucket: String? = nil
     ) throws -> [FileRecord] {
         try dbQueue.read { db in
             var request = FileRecord
@@ -264,9 +265,15 @@ final class DatabaseService: @unchecked Sendable {
             }
 
             if let notVerifiedSince {
-                request = request.filter(
-                    FileRecord.Columns.remoteVerifiedAt == nil || FileRecord.Columns.remoteVerifiedAt < notVerifiedSince
-                )
+                // A verification only counts if it is recent and was made against the same bucket.
+                var stale = FileRecord.Columns.remoteVerifiedAt == nil
+                    || FileRecord.Columns.remoteVerifiedAt < notVerifiedSince
+                if let verifiedInBucket {
+                    stale = stale
+                        || FileRecord.Columns.remoteVerifiedBucket == nil
+                        || FileRecord.Columns.remoteVerifiedBucket != verifiedInBucket
+                }
+                request = request.filter(stale)
             }
 
             return try request.fetchAll(db)
@@ -439,7 +446,7 @@ final class DatabaseService: @unchecked Sendable {
     }
 
     /// Records that the remote audit confirmed these objects, so they aren't checked again for a while.
-    func markRemoteVerified(ids: [Int64], at date: Date = Date()) throws {
+    func markRemoteVerified(ids: [Int64], bucket: String? = nil, at date: Date = Date()) throws {
         guard !ids.isEmpty else {
             return
         }
@@ -447,8 +454,8 @@ final class DatabaseService: @unchecked Sendable {
         try dbQueue.write { db in
             for id in ids {
                 try db.execute(
-                    sql: "UPDATE \(FileRecord.databaseTableName) SET remoteVerifiedAt = ? WHERE id = ?",
-                    arguments: [date, id]
+                    sql: "UPDATE \(FileRecord.databaseTableName) SET remoteVerifiedAt = ?, remoteVerifiedBucket = ? WHERE id = ?",
+                    arguments: [date, bucket, id]
                 )
             }
         }
@@ -596,6 +603,12 @@ final class DatabaseService: @unchecked Sendable {
         migrator.registerMigration("addFileRecordRemoteVerifiedAt") { db in
             try db.alter(table: FileRecord.databaseTableName) { table in
                 table.add(column: "remoteVerifiedAt", .datetime)
+            }
+        }
+
+        migrator.registerMigration("addFileRecordRemoteVerifiedBucket") { db in
+            try db.alter(table: FileRecord.databaseTableName) { table in
+                table.add(column: "remoteVerifiedBucket", .text)
             }
         }
 

@@ -1331,7 +1331,8 @@ final class BackupEngine: @unchecked Sendable {
                 afterRelativePath: lastRelativePath,
                 limit: Self.remoteAuditBatchSize,
                 uploadedBefore: uploadedBefore,
-                notVerifiedSince: notVerifiedSince
+                notVerifiedSince: notVerifiedSince,
+                verifiedInBucket: bucket
             )
 
             guard !uploadedFiles.isEmpty else {
@@ -1394,7 +1395,7 @@ final class BackupEngine: @unchecked Sendable {
                 }
             )
 
-            try database.markRemoteVerified(ids: verifiedRecordIDs)
+            try database.markRemoteVerified(ids: verifiedRecordIDs, bucket: bucket)
 
             if !pendingPlansFromBatch.isEmpty {
                 let orderedPendingPlans = pendingPlansFromBatch.sorted { lhs, rhs in
