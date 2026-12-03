@@ -1,5 +1,6 @@
 import AWSS3
 import Foundation
+import KeychainAccess
 import XCTest
 @testable import IceVault
 
@@ -164,6 +165,76 @@ final class AppStateTests: XCTestCase {
         XCTAssertEqual(mockS3.putObjectInputs.count, 1)
         XCTAssertEqual(mockS3.putObjectInputs.first?.key, "file.txt")
         XCTAssertEqual(appState.credentialSource, .keychain)
+    }
+
+    func testBackupWithLockedKeychainFailsLoudlyAndRecoversAfterUnlock() async throws {
+        let (userDefaults, suiteName) = makeUserDefaults()
+        defer { clearUserDefaults(userDefaults, suiteName: suiteName) }
+
+        let sourceRoot = try makeTemporaryDirectory(prefix: "IceVaultTests-AppState-LockedSource")
+        defer { try? FileManager.default.removeItem(at: sourceRoot) }
+        try Data("locked-keychain".utf8).write(to: sourceRoot.appendingPathComponent("file.txt"))
+
+        let databaseDirectory = try makeTemporaryDirectory(prefix: "IceVaultTests-AppState-LockedDB")
+        defer { try? FileManager.default.removeItem(at: databaseDirectory) }
+        let database = try DatabaseService(databaseURL: databaseDirectory.appendingPathComponent("icevault.sqlite"))
+        let mockS3 = MockAppStateS3Client()
+        let backupEngine = BackupEngine(
+            scanner: FileScanner(),
+            fileManager: .default,
+            database: database,
+            glacierClientFactory: { _, _, _, _, db in
+                GlacierClient(s3Client: mockS3, database: db)
+            }
+        )
+
+        // Keys are saved, but the login keychain is locked (e.g. a scheduled run before anyone logs in).
+        let keychainStore = LockableKeychainStore(
+            values: ["aws.access_key": "access", "aws.secret_key": "secret"],
+            isLocked: true
+        )
+        let appState = AppState(
+            userDefaults: userDefaults,
+            backupEngine: backupEngine,
+            keychainService: KeychainService(keychain: keychainStore),
+            launchAgent: LaunchAgent(launchctlRunner: { _, _ in 0 }),
+            ssoTokenMonitor: SSOTokenMonitor(userDefaults: userDefaults, autoStart: false)
+        )
+        appState.updateSettings(
+            AppState.Settings(
+                awsRegion: "us-east-1",
+                bucket: "bucket",
+                sourcePath: sourceRoot.path
+            )
+        )
+
+        let lockedEntry = await appState.startManualBackup()
+
+        // The run is recorded as failed with the real reason, and nothing is uploaded.
+        let entry = try XCTUnwrap(lockedEntry)
+        XCTAssertEqual(entry.status, .failed)
+        XCTAssertEqual(entry.error, KeychainServiceError.keychainLocked.localizedDescription)
+        XCTAssertEqual(appState.history.first?.id, entry.id)
+        XCTAssertNil(appState.currentJob)
+        XCTAssertFalse(appState.hasAvailableCredentials)
+        XCTAssertEqual(appState.lastKeychainReadError, .keychainLocked)
+        XCTAssertTrue(mockS3.putObjectInputs.isEmpty)
+
+        // A scheduled (headless) run exits non-zero and notifies with that reason.
+        let outcome = HeadlessBackupOutcome.evaluate(entry: entry, authenticationPromptMessage: nil)
+        XCTAssertEqual(outcome, .failed(KeychainServiceError.keychainLocked.localizedDescription))
+        XCTAssertEqual(outcome.exitCode, 1)
+        XCTAssertEqual(outcome.notification?.title, "IceVault: scheduled backup failed")
+        XCTAssertTrue(outcome.notification?.body.contains("Keychain is locked") == true)
+
+        // Once the keychain is unlocked, the next run uses the saved keys.
+        keychainStore.isLocked = false
+        let unlockedEntry = await appState.startManualBackup()
+
+        XCTAssertEqual(unlockedEntry?.status, .completed)
+        XCTAssertNil(appState.lastKeychainReadError)
+        XCTAssertEqual(appState.credentialSource, .keychain)
+        XCTAssertEqual(mockS3.putObjectInputs.count, 1)
     }
 
     func testSettingsCodableStripsCredentialsAndExposesDisplayMetadata() throws {
@@ -1186,6 +1257,32 @@ private final class InMemoryKeychainStore: KeychainStore {
     }
 
     func remove(_ key: String) throws {
+        values.removeValue(forKey: key)
+    }
+}
+
+/// Behaves like the system keychain while the login keychain is locked: reads fail with errSecInteractionNotAllowed.
+private final class LockableKeychainStore: KeychainStore {
+    private var values: [String: String]
+    var isLocked: Bool
+
+    init(values: [String: String], isLocked: Bool) {
+        self.values = values
+        self.isLocked = isLocked
+    }
+
+    func set(_ value: String, key: String) throws {
+        if isLocked { throw Status.interactionNotAllowed }
+        values[key] = value
+    }
+
+    func get(_ key: String) throws -> String? {
+        if isLocked { throw Status.interactionNotAllowed }
+        return values[key]
+    }
+
+    func remove(_ key: String) throws {
+        if isLocked { throw Status.interactionNotAllowed }
         values.removeValue(forKey: key)
     }
 }
