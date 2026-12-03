@@ -637,6 +637,11 @@ final class AppState: ObservableObject {
         ssoTokenMonitor.requestNotificationPermissionIfNeeded()
     }
 
+    /// Re-checks whether credentials can be read, e.g. after the user unlocks the Keychain.
+    func refreshCredentialAvailability() {
+        refreshCredentialState()
+    }
+
     func refreshSSOSessionStatus() {
         guard usesSSOAuthentication else {
             return

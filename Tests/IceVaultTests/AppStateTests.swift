@@ -229,6 +229,11 @@ final class AppStateTests: XCTestCase {
 
         // Once the keychain is unlocked, the next run uses the saved keys.
         keychainStore.isLocked = false
+        // Reopening the menu re-checks the Keychain, so "Backup Now" is enabled again.
+        appState.refreshCredentialAvailability()
+        XCTAssertTrue(appState.hasAvailableCredentials)
+        XCTAssertEqual(appState.credentialSource, .keychain)
+
         let unlockedEntry = await appState.startManualBackup()
 
         XCTAssertEqual(unlockedEntry?.status, .completed)
