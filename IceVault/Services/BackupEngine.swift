@@ -1241,7 +1241,7 @@ final class BackupEngine: @unchecked Sendable {
             let objectKey = try Self.objectKey(for: record, database: database, prefixCache: &keyPrefixCache)
             // A top-level source could gain a path that is another source's bucket folder. Leave such files
             // pending rather than overwrite the other source's objects.
-            if keyPrefixCache[record.sourcePath]?.isEmpty == true {
+            if try Self.sourcePrefix(for: record.sourcePath, database: database, prefixCache: &keyPrefixCache).isEmpty {
                 let otherPrefixes: [String]
                 if let cached = otherPrefixesCache[record.sourcePath] {
                     otherPrefixes = cached
@@ -1792,16 +1792,22 @@ final class BackupEngine: @unchecked Sendable {
         if !record.glacierKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return record.glacierKey
         }
-        let prefix: String
-        if let cached = prefixCache[record.sourcePath] {
-            prefix = cached
-        } else {
-            guard let stored = try database.sourceKeyPrefix(for: record.sourcePath) else {
-                throw BackupEngineError.missingSourceKeyPrefix(record.sourcePath)
-            }
-            prefixCache[record.sourcePath] = stored
-            prefix = stored
-        }
+        let prefix = try sourcePrefix(for: record.sourcePath, database: database, prefixCache: &prefixCache)
         return SourceKeyPrefix.objectKey(prefix: prefix, relativePath: record.relativePath)
+    }
+
+    private static func sourcePrefix(
+        for sourcePath: String,
+        database: DatabaseService,
+        prefixCache: inout [String: String]
+    ) throws -> String {
+        if let cached = prefixCache[sourcePath] {
+            return cached
+        }
+        guard let stored = try database.sourceKeyPrefix(for: sourcePath) else {
+            throw BackupEngineError.missingSourceKeyPrefix(sourcePath)
+        }
+        prefixCache[sourcePath] = stored
+        return stored
     }
 }

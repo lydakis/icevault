@@ -408,6 +408,38 @@ final class SourceKeyPrefixTests: XCTestCase {
         XCTAssertTrue(warnings.contains { $0.contains("another backed-up folder") }, "\(warnings)")
     }
 
+    func testTopLevelPendingFileWithStoredKeyIsNotUploadedIntoAnotherSourcesFolder() async throws {
+        let sourceRoot = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: sourceRoot) }
+        let fileURL = sourceRoot.appendingPathComponent("Test-Mac/Docs/report.pdf")
+        try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("report".utf8).write(to: fileURL)
+        let attributes = try FileManager.default.attributesOfItem(atPath: fileURL.path)
+
+        let database = try makeDatabaseService()
+        // A top-level file the audit marked pending, which keeps its earlier key.
+        var pending = FileRecord(
+            sourcePath: sourceRoot.path,
+            relativePath: "Test-Mac/Docs/report.pdf",
+            fileSize: Int64(truncating: attributes[.size] as! NSNumber),
+            modifiedAt: try XCTUnwrap(attributes[.modificationDate] as? Date),
+            sha256: "abc",
+            glacierKey: "Test-Mac/Docs/report.pdf",
+            uploadedAt: nil,
+            storageClass: FileRecord.deepArchiveStorageClass
+        )
+        try database.insertFile(&pending)
+        _ = try database.assignSourceKeyPrefix(for: "/Volumes/External/Docs", bucket: "bucket", layout: .perSourceFolder, computerName: "Test Mac")
+
+        let mockS3 = MockBackupEngineS3Client()
+        let job = try await runBackup(sourceRoot: sourceRoot, database: database, s3: mockS3)
+
+        XCTAssertEqual(try database.sourceKeyPrefix(for: sourceRoot.path), "")
+        XCTAssertTrue(mockS3.putObjectInputs.isEmpty)
+        let warnings = await MainActor.run { job.warnings }
+        XCTAssertTrue(warnings.contains { $0.contains("another backed-up folder") }, "\(warnings)")
+    }
+
     // MARK: - Helpers
 
     @discardableResult
