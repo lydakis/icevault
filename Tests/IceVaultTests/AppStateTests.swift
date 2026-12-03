@@ -181,6 +181,7 @@ final class AppStateTests: XCTestCase {
         let database = try DatabaseService(databaseURL: databaseDirectory.appendingPathComponent("icevault.sqlite"))
         let mockS3 = MockAppStateS3Client()
         let backupEngine = BackupEngine(
+            newSourceLayout: .bucketRoot,
             scanner: FileScanner(),
             fileManager: .default,
             database: database,
