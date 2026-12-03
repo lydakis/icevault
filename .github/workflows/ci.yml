@@ -19,7 +19,7 @@ jobs:
       matrix:
         deps: [pinned, latest]
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - name: Toolchain
         run: |
