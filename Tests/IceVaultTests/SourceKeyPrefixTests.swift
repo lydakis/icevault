@@ -63,7 +63,7 @@ final class SourceKeyPrefixTests: XCTestCase {
     func testSourcesWithSameFolderNameGetDistinctPrefixes() throws {
         let database = try makeDatabaseService()
 
-        let internal = try database.assignSourceKeyPrefix(
+        let internalDrive = try database.assignSourceKeyPrefix(
             for: "/Users/sam/Photos",
             bucket: "bucket",
             layout: .perSourceFolder,
@@ -82,7 +82,7 @@ final class SourceKeyPrefixTests: XCTestCase {
             computerName: "Mac"
         )
 
-        XCTAssertEqual(internal, "Mac/Photos")
+        XCTAssertEqual(internalDrive, "Mac/Photos")
         XCTAssertEqual(external, "Mac/Photos-2")
         XCTAssertEqual(third, "Mac/Photos-3")
     }
