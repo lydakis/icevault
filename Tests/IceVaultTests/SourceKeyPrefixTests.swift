@@ -333,6 +333,47 @@ final class SourceKeyPrefixTests: XCTestCase {
         XCTAssertEqual(s3.listedPrefixes.count, 2)
     }
 
+    func testExistingFolderIsNotReusedInANewBucketWhereItIsTaken() async throws {
+        let parent = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: parent) }
+        let sourceRoot = parent.appendingPathComponent("Documents", isDirectory: true)
+        try FileManager.default.createDirectory(at: sourceRoot, withIntermediateDirectories: true)
+        try Data("report".utf8).write(to: sourceRoot.appendingPathComponent("report.pdf"))
+
+        let database = try makeDatabaseService()
+        // The source got Test-Mac/Documents in its first bucket.
+        XCTAssertEqual(
+            try database.assignSourceKeyPrefix(for: sourceRoot.path, bucket: "old-bucket", layout: .perSourceFolder, computerName: "Test Mac"),
+            "Test-Mac/Documents"
+        )
+        let mockS3 = MockBackupEngineS3Client()
+        // In the new bucket, another Mac already stores files under that folder.
+        let s3 = PrefixOccupiedS3Client(inner: mockS3, occupiedPrefixes: ["Test-Mac/Documents/"])
+        let backupEngine = BackupEngine(
+            computerName: { "Test Mac" },
+            database: database,
+            glacierClientFactory: { _, _, _, _, db in GlacierClient(s3Client: s3, database: db) }
+        )
+        let settings = AppState.Settings(
+            awsAccessKey: "access",
+            awsSecretKey: "secret",
+            awsRegion: "us-east-1",
+            bucket: "bucket",
+            sourcePath: sourceRoot.path
+        )
+        let job = await MainActor.run { BackupJob(sourceRoot: sourceRoot.path, bucket: "bucket") }
+
+        do {
+            try await backupEngine.run(job: job, settings: settings)
+            XCTFail("Expected the backup to refuse a taken folder")
+        } catch BackupEngineError.bucketFolderTaken(let prefix, let bucket) {
+            XCTAssertEqual(prefix, "Test-Mac/Documents")
+            XCTAssertEqual(bucket, "bucket")
+        }
+        XCTAssertTrue(mockS3.putObjectInputs.isEmpty)
+        XCTAssertFalse(try database.hasSourceUsedBucket(sourceRoot.path, bucket: "bucket"))
+    }
+
     // MARK: - Helpers
 
     @discardableResult

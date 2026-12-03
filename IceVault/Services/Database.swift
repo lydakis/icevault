@@ -631,6 +631,17 @@ final class DatabaseService: @unchecked Sendable {
         return candidate
     }
 
+    /// True if `sourceRoot` has backed up to `bucket` before.
+    func hasSourceUsedBucket(_ sourceRoot: String, bucket: String) throws -> Bool {
+        try dbQueue.read { db in
+            try Bool.fetchOne(
+                db,
+                sql: "SELECT EXISTS(SELECT 1 FROM \(Self.sourceKeyPrefixBucketTableName) WHERE sourcePath = ? AND bucket = ?)",
+                arguments: [sourceRoot, bucket]
+            ) ?? false
+        }
+    }
+
     /// Remembers every bucket a source has backed up to, since its objects stay in each one.
     private static func recordSourceBucket(sourceRoot: String, bucket: String, db: Database) throws {
         try db.execute(

@@ -11,6 +11,7 @@ enum BackupEngineError: LocalizedError {
     case bucketVersioningNotEnabled(bucket: String, state: BucketVersioningState)
     case anotherBackupRunning
     case missingSourceKeyPrefix(String)
+    case bucketFolderTaken(prefix: String, bucket: String)
 
     var errorDescription: String? {
         switch self {
@@ -28,6 +29,8 @@ enum BackupEngineError: LocalizedError {
             return "Backup finished scanning, but \(normalizedPendingCount) file(s) remain pending after upload failures. First error: \(firstErrorDescription)"
         case .anotherBackupRunning:
             return "Another IceVault backup is already running, so this one was skipped."
+        case .bucketFolderTaken(let prefix, let bucket):
+            return "Bucket \(bucket) already has files under \(prefix)/, probably from another Mac's backup, so backing up there would overwrite them. Choose another bucket, or rename this Mac in System Settings > General > Sharing and back up a new source folder."
         case .missingSourceKeyPrefix(let sourceRoot):
             return "IceVault has no bucket folder recorded for \(sourceRoot). Run the backup again."
         case .sourceUnreadable(let path, let reason):
@@ -798,7 +801,15 @@ final class BackupEngine: @unchecked Sendable {
     ) async throws {
         let name = computerName()
         var rejected: Set<String> = []
-        if try database.sourceKeyPrefix(for: sourceRoot) == nil {
+        if let existing = try database.sourceKeyPrefix(for: sourceRoot) {
+            // The folder was chosen for another bucket. Before using it in a new bucket, make sure nothing else
+            // (another Mac, for example) already stores files there.
+            if !existing.isEmpty,
+               try !database.hasSourceUsedBucket(sourceRoot, bucket: bucket),
+               try await glacierClient.hasObjects(underPrefix: existing, bucket: bucket) {
+                throw BackupEngineError.bucketFolderTaken(prefix: existing, bucket: bucket)
+            }
+        } else {
             while true {
                 let candidate = try database.proposeSourceKeyPrefix(
                     for: sourceRoot,
