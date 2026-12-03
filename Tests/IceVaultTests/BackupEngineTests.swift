@@ -1417,11 +1417,17 @@ final class BackupEngineTests: XCTestCase {
             BackupJob(sourceRoot: sourceRoot.path, bucket: "bucket")
         }
 
+        // The final upload can start while the engine is still finishing the scan and remote audit.
+        // Cancel only once everything is scheduled, which is the case this test is about.
+        let allUploadsScheduled = AsyncSignal()
+        backupEngine.afterAllUploadsScheduled = { await allUploadsScheduled.signal() }
+
         let runTask = Task {
             try await backupEngine.run(job: job, settings: settings)
         }
 
         await mockS3.waitUntilFinalUploadStarts()
+        await allUploadsScheduled.wait()
         runTask.cancel()
         await mockS3.releaseFinalUpload()
 
