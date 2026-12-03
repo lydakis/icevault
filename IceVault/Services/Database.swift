@@ -859,17 +859,11 @@ final class DatabaseService: @unchecked Sendable {
             try db.alter(table: DatabaseService.sourceKeyPrefixBucketTableName) { table in
                 table.add(column: "confirmedAt", .datetime)
             }
-            // Sources that already uploaded files own their folder in the bucket they used.
+            // Buckets recorded before this migration were already trusted as owned. File records can't prove
+            // otherwise (a changed file clears its uploadedAt and glacierKey), so keep that trust rather than
+            // mistaking a source's own earlier objects for another Mac's.
             try db.execute(
-                sql: """
-                UPDATE \(DatabaseService.sourceKeyPrefixBucketTableName)
-                SET confirmedAt = ?
-                WHERE EXISTS(
-                    SELECT 1 FROM \(FileRecord.databaseTableName) AS file
-                    WHERE file.sourcePath = \(DatabaseService.sourceKeyPrefixBucketTableName).sourcePath
-                      AND file.uploadedAt IS NOT NULL
-                )
-                """,
+                sql: "UPDATE \(DatabaseService.sourceKeyPrefixBucketTableName) SET confirmedAt = ?",
                 arguments: [Date()]
             )
         }
