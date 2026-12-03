@@ -176,9 +176,10 @@ final class SourceKeyPrefixTests: XCTestCase {
         XCTAssertEqual(try database.otherSourceKeyPrefixes(excluding: "/legacy", bucket: "bucket-a"), ["Mac/Docs"])
         XCTAssertEqual(try database.otherSourceKeyPrefixes(excluding: "/legacy", bucket: "bucket-b"), ["Mac/Photos"])
 
-        // A source that moves to another bucket is tracked there from its next backup.
+        // A source that moves to another bucket is tracked there too, and still owns its folder in the old one,
+        // where its objects remain.
         _ = try database.assignSourceKeyPrefix(for: "/a/Docs", bucket: "bucket-b", layout: .perSourceFolder, computerName: "Mac")
-        XCTAssertEqual(try database.otherSourceKeyPrefixes(excluding: "/legacy", bucket: "bucket-a"), [])
+        XCTAssertEqual(try database.otherSourceKeyPrefixes(excluding: "/legacy", bucket: "bucket-a"), ["Mac/Docs"])
         XCTAssertEqual(
             Set(try database.otherSourceKeyPrefixes(excluding: "/legacy", bucket: "bucket-b")),
             ["Mac/Docs", "Mac/Photos"]

@@ -535,11 +535,7 @@ final class DatabaseService: @unchecked Sendable {
                 sql: "SELECT keyPrefix FROM \(Self.sourceKeyPrefixTableName) WHERE sourcePath = ?",
                 arguments: [sourceRoot]
             ) {
-                // Track the bucket the source last backed up to, so conflict checks only consider that bucket.
-                try db.execute(
-                    sql: "UPDATE \(Self.sourceKeyPrefixTableName) SET bucket = ? WHERE sourcePath = ?",
-                    arguments: [bucket, sourceRoot]
-                )
+                try Self.recordSourceBucket(sourceRoot: sourceRoot, bucket: bucket, db: db)
                 return existing
             }
 
@@ -553,11 +549,12 @@ final class DatabaseService: @unchecked Sendable {
 
             try db.execute(
                 sql: """
-                INSERT INTO \(Self.sourceKeyPrefixTableName) (sourcePath, keyPrefix, bucket, assignedAt)
-                VALUES (?, ?, ?, ?)
+                INSERT INTO \(Self.sourceKeyPrefixTableName) (sourcePath, keyPrefix, assignedAt)
+                VALUES (?, ?, ?)
                 """,
-                arguments: [sourceRoot, prefix, bucket, Date()]
+                arguments: [sourceRoot, prefix, Date()]
             )
+            try Self.recordSourceBucket(sourceRoot: sourceRoot, bucket: bucket, db: db)
             return prefix
         }
     }
@@ -619,14 +616,24 @@ final class DatabaseService: @unchecked Sendable {
         return candidate
     }
 
-    /// The non-empty prefixes of every source except `sourceRoot` that last backed up to `bucket`.
+    /// Remembers every bucket a source has backed up to, since its objects stay in each one.
+    private static func recordSourceBucket(sourceRoot: String, bucket: String, db: Database) throws {
+        try db.execute(
+            sql: "INSERT OR IGNORE INTO \(sourceKeyPrefixBucketTableName) (sourcePath, bucket) VALUES (?, ?)",
+            arguments: [sourceRoot, bucket]
+        )
+    }
+
+    /// The non-empty prefixes of every source except `sourceRoot` that has ever backed up to `bucket`.
     func otherSourceKeyPrefixes(excluding sourceRoot: String, bucket: String) throws -> [String] {
         try dbQueue.read { db in
             try String.fetchAll(
                 db,
                 sql: """
-                SELECT keyPrefix FROM \(Self.sourceKeyPrefixTableName)
-                WHERE sourcePath != ? AND keyPrefix != '' AND bucket = ?
+                SELECT DISTINCT prefix.keyPrefix
+                FROM \(Self.sourceKeyPrefixTableName) AS prefix
+                JOIN \(Self.sourceKeyPrefixBucketTableName) AS used ON used.sourcePath = prefix.sourcePath
+                WHERE prefix.sourcePath != ? AND prefix.keyPrefix != '' AND used.bucket = ?
                 """,
                 arguments: [sourceRoot, bucket]
             )
@@ -634,6 +641,7 @@ final class DatabaseService: @unchecked Sendable {
     }
 
     private static let sourceKeyPrefixTableName = "sourceKeyPrefixes"
+    private static let sourceKeyPrefixBucketTableName = "sourceKeyPrefixBuckets"
 
     /// True if `candidate` equals or nests with another source's prefix, or if any uploaded key of another
     /// source already lives under `candidate/`.
@@ -781,8 +789,13 @@ final class DatabaseService: @unchecked Sendable {
             try db.create(table: DatabaseService.sourceKeyPrefixTableName) { table in
                 table.primaryKey("sourcePath", .text)
                 table.column("keyPrefix", .text).notNull()
-                table.column("bucket", .text).notNull().defaults(to: "")
                 table.column("assignedAt", .datetime).notNull()
+            }
+            try db.create(table: DatabaseService.sourceKeyPrefixBucketTableName) { table in
+                table.column("sourcePath", .text).notNull()
+                    .references(DatabaseService.sourceKeyPrefixTableName, column: "sourcePath", onDelete: .cascade)
+                table.column("bucket", .text).notNull()
+                table.primaryKey(["sourcePath", "bucket"])
             }
         }
 
