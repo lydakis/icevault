@@ -1,5 +1,5 @@
 {
-  "originHash" : "c406f3c1d2cb12c9933e9e50b430dde9769ca9b4b6f08c992bd23de60e080f35",
+  "originHash" : "2e4df1b6ca1c7b0d10a24a10edb0c13801e0a9f7d6d57a666b64349c896c38d5",
   "pins" : [
     {
       "identity" : "async-http-client",
@@ -24,8 +24,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/awslabs/aws-sdk-swift",
       "state" : {
-        "revision" : "9416104974f2fd6cbf456a38f0a1db0655ab6cb9",
-        "version" : "1.8.42"
+        "revision" : "d86ab6e7f213b107815ef85e8434b538c72c77d2",
+        "version" : "1.8.43"
       }
     },
     {
@@ -51,8 +51,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/smithy-lang/smithy-swift",
       "state" : {
-        "revision" : "631ca38725024667384d7f766250a82931efece0",
-        "version" : "0.270.0"
+        "revision" : "eb291895642b481b5a3b5431d4e93f054386fc6a",
+        "version" : "0.271.0"
       }
     },
     {
@@ -87,8 +87,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/apple/swift-async-algorithms.git",
       "state" : {
-        "revision" : "13713a4ffdee8abd929f92568ee9462a46ae26e0",
-        "version" : "1.1.7"
+        "revision" : "3da39bbc4e687d4192af7c9cf4eab805745a0b9c",
+        "version" : "1.1.5"
       }
     },
     {
@@ -115,6 +115,15 @@
       "location" : "https://github.com/apple/swift-collections.git",
       "state" : {
         "revision" : "a0cb0954ecb21e4e31b0070e6ed5674e8556685a",
+        "version" : "1.6.0"
+      }
+    },
+    {
+      "identity" : "swift-configuration",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/apple/swift-configuration.git",
+      "state" : {
+        "revision" : "5c071d3a823f0e79f7eed4fe14f5bb8ee91fa669",
         "version" : "1.6.0"
       }
     },
